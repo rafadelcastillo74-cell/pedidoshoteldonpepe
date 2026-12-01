@@ -1,0 +1,1298 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Central de Pedidos</title>
+    <meta name="description" content="Aplicación web colaborativa con Firebase para gestionar solicitudes de pedidos, control de fechas y confirmación por administradores." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+      body { font-family: 'DM Sans', system-ui, sans-serif; }
+      h1, h2, h3, .font-display { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; }
+      .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    </style>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
+    <div id="app" class="min-h-screen flex flex-col">
+      <div class="flex-1 flex items-center justify-center p-6 text-sm text-slate-600">
+        Cargando aplicación...
+      </div>
+    </div>
+
+    <script type="module">
+      import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+      import {
+        getAuth,
+        GoogleAuthProvider,
+        signInWithPopup,
+        signInWithEmailAndPassword,
+        createUserWithEmailAndPassword,
+        onAuthStateChanged,
+        signOut
+      } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+      import {
+        getFirestore,
+        collection,
+        doc,
+        setDoc,
+        addDoc,
+        updateDoc,
+        deleteDoc,
+        onSnapshot,
+        query,
+        where,
+        orderBy,
+        writeBatch,
+        serverTimestamp,
+        Timestamp
+      } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js';
+
+      // Configuración de tu proyecto Firebase gratuito
+      const firebaseConfig = {
+        projectId: 'rock-insight-kwh4c',
+        appId: '1:939442815533:web:e52fa3e9d29500a9ac2ea4',
+        apiKey: 'AIzaSyCmcar3jFNnRHv5KlLfGzqFSt-Ykx924CM',
+        authDomain: 'rock-insight-kwh4c.firebaseapp.com',
+        firestoreDatabaseId: 'ai-studio-c2b1687f-6a8b-417f-9eb5-849c66c29fdc',
+        storageBucket: 'rock-insight-kwh4c.firebasestorage.app',
+        messagingSenderId: '939442815533'
+      };
+
+      const PRIMARY_ADMIN_EMAIL = 'rafamalmo74@gmail.com';
+      const SYNTHETIC_DOMAIN = 'pedidos.local';
+      const CATEGORIES = ['General', 'Oficina', 'Almacén', 'Informática', 'Limpieza', 'Ferretería', 'Otros'];
+
+      const app = initializeApp(firebaseConfig);
+      const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      const auth = getAuth(app);
+      const secondaryApp = initializeApp(firebaseConfig, 'SecondaryUserCreator');
+      const secondaryAuth = getAuth(secondaryApp);
+
+      const state = {
+        authUser: null,
+        authReady: false,
+        profile: null,
+        profileLoading: true,
+        unauthorized: false,
+        activeTab: 'orders',
+        orders: [],
+        ordersLoading: true,
+        users: [],
+        usersLoading: true,
+        statusFilter: 'todos',
+        categoryFilter: 'todas',
+        searchQuery: '',
+        productDraft: '',
+        selectedIds: new Set(),
+        confirmDeleteOrderId: null,
+        confirmDeleteUserId: null,
+        editingOrderId: null,
+        accountMode: 'username',
+        loginError: '',
+        loginNotice: '',
+        orderNotice: '',
+        orderError: '',
+        userNotice: '',
+        userError: '',
+        unsubProfile: null,
+        unsubOrders: null,
+        unsubUsers: null
+      };
+
+      const $app = document.getElementById('app');
+
+      function esc(value) {
+        return String(value ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function resolveLoginEmail(identifier) {
+        const clean = identifier.trim().toLowerCase();
+        return clean.includes('@') ? clean.slice(0, 150) : `${clean}@${SYNTHETIC_DOMAIN}`.slice(0, 150);
+      }
+
+      function extractUsername(email) {
+        const clean = email.trim().toLowerCase();
+        if (clean.endsWith(`@${SYNTHETIC_DOMAIN}`)) {
+          return clean.slice(0, -(`@${SYNTHETIC_DOMAIN}`.length));
+        }
+        return (clean.split('@')[0] || 'usuario').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60) || 'usuario';
+      }
+
+      function formatTs(ts) {
+        if (!ts || typeof ts.toDate !== 'function') return '—';
+        const d = ts.toDate();
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} · ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function toDatetimeLocal(ts) {
+        const d = ts && typeof ts.toDate === 'function' ? ts.toDate() : new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function isAdmin() {
+        return Boolean(state.profile && (state.profile.role === 'admin' || state.profile.isPrimary));
+      }
+
+      function cleanupDataListeners() {
+        if (state.unsubOrders) { state.unsubOrders(); state.unsubOrders = null; }
+        if (state.unsubUsers) { state.unsubUsers(); state.unsubUsers = null; }
+      }
+
+      function startDataListeners() {
+        cleanupDataListeners();
+
+        state.ordersLoading = true;
+        const ordersQuery = query(
+          collection(db, 'orders'),
+          where('status', 'in', ['pendiente', 'pedido', 'recibido'])
+        );
+        state.unsubOrders = onSnapshot(
+          ordersQuery,
+          (snap) => {
+            const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            items.sort((a, b) => {
+              const tA = a.requestedAt && typeof a.requestedAt.toMillis === 'function' ? a.requestedAt.toMillis() : Date.now();
+              const tB = b.requestedAt && typeof b.requestedAt.toMillis === 'function' ? b.requestedAt.toMillis() : Date.now();
+              return tB - tA;
+            });
+            state.orders = items;
+            state.ordersLoading = false;
+            render();
+          },
+          (err) => {
+            state.ordersLoading = false;
+            state.orderError = `Error leyendo pedidos: ${err.message}`;
+            render();
+          }
+        );
+
+        if (isAdmin()) {
+          state.usersLoading = true;
+          const usersQuery = query(collection(db, 'users'), orderBy('createdAt', 'desc'));
+          state.unsubUsers = onSnapshot(
+            usersQuery,
+            (snap) => {
+              state.users = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+              state.usersLoading = false;
+              render();
+            },
+            (err) => {
+              state.usersLoading = false;
+              state.userError = `Error leyendo cuentas: ${err.message}`;
+              render();
+            }
+          );
+        }
+      }
+
+      onAuthStateChanged(auth, (user) => {
+        if (state.unsubProfile) { state.unsubProfile(); state.unsubProfile = null; }
+        cleanupDataListeners();
+
+        state.authUser = user;
+        state.authReady = true;
+        state.loginError = '';
+        state.activeTab = 'orders';
+
+        if (!user) {
+          state.profile = null;
+          state.unauthorized = false;
+          state.profileLoading = false;
+          render();
+          return;
+        }
+
+        state.profileLoading = true;
+        render();
+
+        const isPrimary =
+          user.email &&
+          user.email.toLowerCase() === PRIMARY_ADMIN_EMAIL &&
+          user.emailVerified === true;
+
+        const userRef = doc(db, 'users', user.uid);
+        let bootstrapping = false;
+
+        state.unsubProfile = onSnapshot(
+          userRef,
+          async (snap) => {
+            if (snap.exists()) {
+              const data = snap.data();
+              const account = {
+                uid: data.uid || snap.id,
+                displayName: data.displayName || user.displayName || 'Usuario',
+                username: data.username || '',
+                loginEmail: data.loginEmail || user.email || '',
+                role: isPrimary ? 'admin' : data.role === 'admin' ? 'admin' : 'user',
+                isPrimary: isPrimary || Boolean(data.isPrimary),
+                active: isPrimary ? true : Boolean(data.active)
+              };
+
+              if (!account.active) {
+                state.profile = null;
+                state.unauthorized = true;
+                cleanupDataListeners();
+              } else {
+                const roleChanged = !state.profile || state.profile.role !== account.role;
+                state.profile = account;
+                state.unauthorized = false;
+                if (roleChanged || !state.unsubOrders) {
+                  startDataListeners();
+                }
+              }
+              state.profileLoading = false;
+              render();
+              return;
+            }
+
+            if (isPrimary && !bootstrapping) {
+              bootstrapping = true;
+              const email = (user.email || PRIMARY_ADMIN_EMAIL).toLowerCase();
+              try {
+                await setDoc(userRef, {
+                  uid: user.uid,
+                  displayName: (user.displayName || 'Administrador Principal').trim().slice(0, 80),
+                  username: extractUsername(email),
+                  loginEmail: email,
+                  role: 'admin',
+                  isPrimary: true,
+                  active: true,
+                  createdByUid: user.uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp()
+                });
+              } catch (err) {
+                state.profileLoading = false;
+                state.loginError = err.message;
+                render();
+              }
+              return;
+            }
+
+            if (!isPrimary) {
+              state.profile = null;
+              state.unauthorized = true;
+              state.profileLoading = false;
+              render();
+            }
+          },
+          (err) => {
+            state.profileLoading = false;
+            state.loginError = err.message;
+            render();
+          }
+        );
+      });
+
+      function renderLogin() {
+        return `
+          <div class="min-h-screen bg-slate-50 flex flex-col justify-center py-6 sm:py-12 px-4 sm:px-6 lg:px-8">
+            <div class="max-w-5xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
+              <div class="order-2 lg:order-1 lg:col-span-6 flex flex-col justify-between bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+                <div class="space-y-6">
+                  <div>
+                    <p class="text-xs font-medium text-blue-700">Gestión compartida de compras</p>
+                    <h1 class="mt-2 text-3xl font-bold tracking-tight text-slate-900">Central de Pedidos</h1>
+                    <p class="mt-3 text-sm text-slate-600 leading-relaxed">
+                      Listado único en tiempo real para centralizar todo lo que necesita el equipo sin duplicar artículos y con registro automático de fecha y hora.
+                    </p>
+                  </div>
+                  <div class="border-t border-slate-200 pt-6 space-y-4 text-xs text-slate-600">
+                    <div>
+                      <div class="text-sm font-semibold text-slate-900">Listado visible para todos</div>
+                      <p class="mt-0.5">Cualquier usuario autorizado ve lo ya solicitado o pedido para no repetir cosas.</p>
+                    </div>
+                    <div>
+                      <div class="text-sm font-semibold text-slate-900">Fecha y hora automática</div>
+                      <p class="mt-0.5">Cada artículo guarda el día y la hora exacta al instante. Solo los administradores pueden editarlo.</p>
+                    </div>
+                    <div>
+                      <div class="text-sm font-semibold text-slate-900">Confirmación exclusiva de administradores</div>
+                      <p class="mt-0.5">Solo la cuenta principal y los administradores autorizados pueden confirmar pedidos.</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="border-t border-slate-200 pt-5 mt-8 text-xs text-slate-500">
+                  Base de datos gratuita en tiempo real con Firebase Firestore
+                </div>
+              </div>
+
+              <div class="order-1 lg:order-2 lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 sm:p-8 flex flex-col justify-center">
+                <div class="mb-5">
+                  <p class="lg:hidden text-xs font-medium text-blue-700 mb-1">Central de Pedidos</p>
+                  <h2 class="text-xl font-bold text-slate-900">Iniciar sesión</h2>
+                  <p class="text-sm text-slate-600 mt-1">Accede con tu usuario o correo asignado por el administrador.</p>
+                </div>
+
+                ${state.loginError ? `
+                  <div class="mb-4 p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800 leading-relaxed">
+                    ${esc(state.loginError)}
+                  </div>
+                ` : ''}
+
+                <form id="login-form" class="space-y-4">
+                  <div>
+                    <label for="login-id" class="block text-xs font-medium text-slate-700 mb-1.5">Nombre de usuario o correo electrónico</label>
+                    <input id="login-id" type="text" required autocomplete="username" placeholder="ej. carlos.almacen o carlos@empresa.com"
+                      class="w-full px-3.5 py-2.5 min-h-[44px] text-base sm:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  </div>
+                  <div>
+                    <label for="login-pass" class="block text-xs font-medium text-slate-700 mb-1.5">Contraseña</label>
+                    <input id="login-pass" type="password" required autocomplete="current-password" placeholder="••••••••"
+                      class="w-full px-3.5 py-2.5 min-h-[44px] text-base sm:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  </div>
+                  <button type="submit" class="w-full min-h-[44px] py-2.5 px-4 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer">
+                    Entrar con usuario y contraseña
+                  </button>
+                </form>
+
+                <div class="my-5 flex items-center gap-3">
+                  <div class="h-px flex-1 bg-slate-200"></div>
+                  <span class="text-xs text-slate-400">o acceso de cuenta principal</span>
+                  <div class="h-px flex-1 bg-slate-200"></div>
+                </div>
+
+                <button id="google-login-btn" type="button" class="w-full min-h-[44px] inline-flex items-center justify-center gap-2.5 py-2.5 px-4 text-sm font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer">
+                  Iniciar sesión con Google
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function getFilteredOrders() {
+        const q = state.searchQuery.trim().toLowerCase();
+        return state.orders.filter((item) => {
+          if (state.statusFilter !== 'todos' && item.status !== state.statusFilter) return false;
+          if (state.categoryFilter !== 'todas' && item.category !== state.categoryFilter) return false;
+          if (q) {
+            const hay = `${item.productName} ${item.notes} ${item.requestedByName}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+      }
+
+      function renderOrdersTab() {
+        const admin = isAdmin();
+        const filtered = getFilteredOrders();
+        let pendingCount = 0, orderedCount = 0, receivedCount = 0, urgentCount = 0;
+        for (const o of state.orders) {
+          if (o.status === 'pendiente') { pendingCount++; if (o.priority === 'urgente') urgentCount++; }
+          else if (o.status === 'pedido') orderedCount++;
+          else if (o.status === 'recibido') receivedCount++;
+        }
+
+        const draftTerm = state.productDraft.trim().toLowerCase();
+        const dupes = draftTerm.length >= 3
+          ? state.orders.filter((o) => o.status !== 'recibido' && (o.productName || '').toLowerCase().includes(draftTerm)).slice(0, 3)
+          : [];
+
+        const pendingFilteredIds = filtered.filter((o) => o.status === 'pendiente').map((o) => o.id);
+        const allPendingSelected = pendingFilteredIds.length > 0 && pendingFilteredIds.every((id) => state.selectedIds.has(id));
+
+        return `
+          <div class="space-y-6">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              <div class="bg-white border border-slate-200 rounded-xl p-4">
+                <p class="text-xs font-medium text-slate-500">Pendientes por pedir</p>
+                <p class="mt-1.5 text-2xl font-bold text-slate-900 font-mono tabular-nums">${pendingCount}</p>
+              </div>
+              <div class="bg-white border border-slate-200 rounded-xl p-4">
+                <p class="text-xs font-medium text-slate-500">Pedidos confirmados</p>
+                <p class="mt-1.5 text-2xl font-bold text-emerald-700 font-mono tabular-nums">${orderedCount}</p>
+              </div>
+              <div class="bg-white border border-slate-200 rounded-xl p-4">
+                <p class="text-xs font-medium text-slate-500">Recibidos</p>
+                <p class="mt-1.5 text-2xl font-bold text-slate-700 font-mono tabular-nums">${receivedCount}</p>
+              </div>
+              <div class="bg-white border border-slate-200 rounded-xl p-4">
+                <p class="text-xs font-medium text-slate-500">Urgentes pendientes</p>
+                <p class="mt-1.5 text-2xl font-bold text-red-700 font-mono tabular-nums">${urgentCount}</p>
+              </div>
+            </div>
+
+            <section class="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
+              <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-200">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Añadir artículo al pedido</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Comprueba primero el listado para no duplicar compras. La fecha y hora se registran al instante.</p>
+                </div>
+                ${!admin ? `<span class="text-xs text-slate-500">Permiso: añadir artículos · solo lectura en el listado</span>` : ''}
+              </div>
+
+              <form id="add-order-form" class="mt-4 space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-3 sm:gap-4">
+                  <div class="sm:col-span-2 md:col-span-5">
+                    <label for="order-product" class="block text-xs font-medium text-slate-700 mb-1">Artículo o producto</label>
+                    <input id="order-product" type="text" required maxlength="160" value="${esc(state.productDraft)}" placeholder="ej. Folios A4 80g, Tóner HP 85A"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="order-qty" class="block text-xs font-medium text-slate-700 mb-1">Cantidad</label>
+                    <input id="order-qty" type="text" required maxlength="40" value="1 ud" placeholder="ej. 3 cajas"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  </div>
+                  <div class="md:col-span-3">
+                    <label for="order-cat" class="block text-xs font-medium text-slate-700 mb-1">Categoría</label>
+                    <select id="order-cat" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      ${CATEGORIES.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="order-prio" class="block text-xs font-medium text-slate-700 mb-1">Prioridad</label>
+                    <select id="order-prio" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      <option value="normal">Normal</option>
+                      <option value="urgente">Urgente</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="dupe-warning" class="${dupes.length ? '' : 'hidden'} p-3 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900 space-y-1">
+                  <div class="font-semibold">Posible artículo ya registrado en el listado:</div>
+                  <ul class="pl-4 list-disc space-y-0.5 text-amber-800">
+                    ${dupes.map((m) => `<li>${esc(m.productName)} (${esc(m.quantity)}) — ${m.status === 'pendiente' ? 'Pendiente' : 'Pedido'} · por ${esc(m.requestedByName)} el ${esc(formatTs(m.requestedAt))}</li>`).join('')}
+                  </ul>
+                </div>
+
+                <div class="flex flex-col sm:flex-row gap-3 sm:gap-4 sm:items-end">
+                  <div class="flex-1">
+                    <label for="order-notes" class="block text-xs font-medium text-slate-700 mb-1">Notas o referencia (opcional)</label>
+                    <input id="order-notes" type="text" maxlength="500" placeholder="Proveedor habitual, enlace o detalle adicional..."
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  </div>
+                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer whitespace-nowrap">
+                    + Agregar al pedido
+                  </button>
+                </div>
+
+                ${state.orderError ? `<p class="text-xs text-red-700">${esc(state.orderError)}</p>` : ''}
+                ${state.orderNotice ? `<p class="text-xs text-emerald-700 font-medium">${esc(state.orderNotice)}</p>` : ''}
+              </form>
+            </section>
+
+            <section class="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div class="p-4 sm:px-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <div class="grid grid-cols-4 sm:inline-flex gap-1 p-1 bg-slate-100 rounded-lg w-full sm:w-auto">
+                    ${[
+                      ['todos', 'Todos'],
+                      ['pendiente', 'Pendientes'],
+                      ['pedido', 'Pedidos'],
+                      ['recibido', 'Recibidos']
+                    ].map(([id, label]) => `
+                      <button type="button" data-status-filter="${id}"
+                        class="min-h-[38px] sm:min-h-0 px-2 sm:px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${state.statusFilter === id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">
+                        ${label}
+                      </button>
+                    `).join('')}
+                  </div>
+
+                  <select id="filter-category" class="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3 py-1.5 text-base sm:text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700">
+                    <option value="todas" ${state.categoryFilter === 'todas' ? 'selected' : ''}>Todas las categorías</option>
+                    ${CATEGORIES.map((c) => `<option value="${esc(c)}" ${state.categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                  </select>
+                </div>
+
+                <div class="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                  <input id="search-orders" type="text" value="${esc(state.searchQuery)}" placeholder="Buscar artículo o persona..."
+                    class="w-full sm:w-64 px-3 py-2 sm:py-1.5 min-h-[42px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
+                  <div class="flex items-center gap-2">
+                    ${admin && state.selectedIds.size > 0 ? `
+                      <button id="batch-confirm-btn" type="button" class="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer whitespace-nowrap">
+                        Confirmar ${state.selectedIds.size} pedidos
+                      </button>
+                    ` : ''}
+                    <button id="export-csv-btn" type="button" ${filtered.length === 0 ? 'disabled' : ''}
+                      class="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer whitespace-nowrap">
+                      Exportar CSV
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              ${state.ordersLoading ? `
+                <div class="p-6 text-sm text-slate-500">Cargando pedidos...</div>
+              ` : filtered.length === 0 ? `
+                <div class="p-10 text-center space-y-1">
+                  <p class="text-sm font-semibold text-slate-900">No hay artículos en esta vista</p>
+                  <p class="text-xs text-slate-500">Añade un artículo arriba o cambia los filtros.</p>
+                </div>
+              ` : `
+                <div class="md:hidden divide-y divide-slate-200">
+                  ${filtered.map((item) => {
+                    const pending = item.status === 'pendiente';
+                    const ordered = item.status === 'pedido';
+                    return `
+                      <div class="p-4 space-y-2.5">
+                        <div class="flex items-start justify-between gap-3">
+                          <div class="flex items-start gap-2.5 min-w-0">
+                            ${admin && pending ? `<input type="checkbox" data-select-order="${esc(item.id)}" ${state.selectedIds.has(item.id) ? 'checked' : ''} class="mt-1 h-4 w-4 rounded border-slate-300" />` : ''}
+                            <div class="min-w-0">
+                              <div class="font-semibold text-sm text-slate-900">${esc(item.productName)}</div>
+                              <div class="mt-0.5 text-xs text-slate-500">
+                                ${esc(item.category)}${item.priority === 'urgente' ? ' · <span class="font-semibold text-red-700">Urgente</span>' : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <div class="text-sm font-bold text-slate-900 tabular-nums whitespace-nowrap">${esc(item.quantity)}</div>
+                        </div>
+                        ${item.notes ? `<p class="text-xs text-slate-600">${esc(item.notes)}</p>` : ''}
+                        <div class="space-y-1 text-xs">
+                          <div class="flex justify-between gap-2 text-slate-600">
+                            <span>Solicitado por ${esc(item.requestedByName)}</span>
+                            <span class="font-mono tabular-nums">${esc(formatTs(item.requestedAt))}</span>
+                          </div>
+                          ${pending ? `<div class="font-medium text-amber-700">Pendiente de pedir</div>` : ''}
+                          ${ordered ? `
+                            <div class="flex justify-between gap-2">
+                              <span class="font-semibold text-emerald-700">Pedido${item.orderedByName ? ` · ${esc(item.orderedByName)}` : ''}</span>
+                              <span class="font-mono tabular-nums text-slate-700">${esc(formatTs(item.orderedAt))}</span>
+                            </div>
+                          ` : ''}
+                          ${item.status === 'recibido' ? `
+                            <div class="flex justify-between gap-2 text-slate-600">
+                              <span class="font-medium text-slate-700">Recibido</span>
+                              ${item.orderedAt ? `<span class="font-mono tabular-nums">Pedido: ${esc(formatTs(item.orderedAt))}</span>` : ''}
+                            </div>
+                          ` : ''}
+                        </div>
+                        ${admin ? `
+                          <div class="flex flex-wrap gap-2 pt-1">
+                            ${pending ? `<button type="button" data-confirm-order="${esc(item.id)}" class="flex-1 min-h-[42px] px-3 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg cursor-pointer">Confirmar pedido</button>` : ''}
+                            ${ordered ? `<button type="button" data-receive-order="${esc(item.id)}" class="flex-1 min-h-[42px] px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Marcar recibido</button>` : ''}
+                            <button type="button" data-edit-order="${esc(item.id)}" class="min-h-[42px] px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Editar</button>
+                            ${state.confirmDeleteOrderId === item.id ? `
+                              <button type="button" data-delete-order-yes="${esc(item.id)}" class="min-h-[42px] px-3 py-2 text-xs font-semibold text-white bg-red-700 rounded-lg cursor-pointer">Borrar</button>
+                              <button type="button" data-delete-order-no class="min-h-[42px] px-2 text-xs text-slate-600 cursor-pointer">No</button>
+                            ` : `<button type="button" data-delete-order="${esc(item.id)}" class="min-h-[42px] px-3 py-2 text-xs text-red-700 border border-slate-300 rounded-lg cursor-pointer">Eliminar</button>`}
+                          </div>
+                        ` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                <div class="hidden md:block overflow-x-auto">
+                  <table class="w-full text-left border-collapse">
+                    <thead>
+                      <tr class="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                        ${admin ? `<th class="py-3 pl-6 pr-2 w-10"><input id="select-all-pending" type="checkbox" ${allPendingSelected ? 'checked' : ''} ${pendingFilteredIds.length === 0 ? 'disabled' : ''} class="rounded border-slate-300 cursor-pointer" /></th>` : ''}
+                        <th class="py-3 ${admin ? 'px-3' : 'pl-6 pr-3'}">Artículo</th>
+                        <th class="py-3 px-3">Cantidad</th>
+                        <th class="py-3 px-3">Solicitado el</th>
+                        <th class="py-3 px-3">Estado y confirmación</th>
+                        ${admin ? `<th class="py-3 pl-3 pr-6 text-right">Acciones</th>` : ''}
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-200 text-sm">
+                      ${filtered.map((item) => {
+                        const pending = item.status === 'pendiente';
+                        const ordered = item.status === 'pedido';
+                        return `
+                          <tr class="hover:bg-slate-50/80 align-top">
+                            ${admin ? `<td class="py-3.5 pl-6 pr-2">${pending ? `<input type="checkbox" data-select-order="${esc(item.id)}" ${state.selectedIds.has(item.id) ? 'checked' : ''} class="mt-0.5 rounded border-slate-300 cursor-pointer" />` : ''}</td>` : ''}
+                            <td class="py-3.5 ${admin ? 'px-3' : 'pl-6 pr-3'} min-w-[240px]">
+                              <div class="font-medium text-slate-900">${esc(item.productName)}</div>
+                              <div class="mt-0.5 text-xs text-slate-500">
+                                ${esc(item.category)}${item.priority === 'urgente' ? ' · <span class="font-semibold text-red-700">Urgente</span>' : ''}${item.notes ? ` · <span class="text-slate-600">${esc(item.notes)}</span>` : ''}
+                              </div>
+                            </td>
+                            <td class="py-3.5 px-3 font-medium text-slate-900 tabular-nums whitespace-nowrap">${esc(item.quantity)}</td>
+                            <td class="py-3.5 px-3 whitespace-nowrap">
+                              <div class="font-mono text-xs text-slate-800 tabular-nums">${esc(formatTs(item.requestedAt))}</div>
+                              <div class="text-xs text-slate-500 mt-0.5">por ${esc(item.requestedByName)}</div>
+                            </td>
+                            <td class="py-3.5 px-3 min-w-[200px]">
+                              ${pending ? `<span class="text-xs font-medium text-amber-700">Pendiente de pedir</span>` : ''}
+                              ${ordered ? `
+                                <div class="text-xs font-semibold text-emerald-700">Pedido confirmado</div>
+                                <div class="mt-0.5 font-mono text-xs text-slate-700 tabular-nums">${esc(formatTs(item.orderedAt))}</div>
+                                ${item.orderedByName ? `<div class="text-xs text-slate-500">por ${esc(item.orderedByName)}</div>` : ''}
+                              ` : ''}
+                              ${item.status === 'recibido' ? `
+                                <div class="text-xs font-medium text-slate-700">Recibido</div>
+                                ${item.orderedAt ? `<div class="mt-0.5 font-mono text-xs text-slate-500 tabular-nums">Pedido: ${esc(formatTs(item.orderedAt))}</div>` : ''}
+                              ` : ''}
+                            </td>
+                            ${admin ? `
+                              <td class="py-3.5 pl-3 pr-6 text-right whitespace-nowrap">
+                                <div class="inline-flex items-center gap-1.5">
+                                  ${pending ? `<button type="button" data-confirm-order="${esc(item.id)}" class="px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer">Confirmar pedido</button>` : ''}
+                                  ${ordered ? `<button type="button" data-receive-order="${esc(item.id)}" class="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer">Recibido</button>` : ''}
+                                  <button type="button" data-edit-order="${esc(item.id)}" class="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer">Editar</button>
+                                  ${state.confirmDeleteOrderId === item.id ? `
+                                    <button type="button" data-delete-order-yes="${esc(item.id)}" class="px-2 py-1 text-xs font-semibold text-white bg-red-700 rounded cursor-pointer">Borrar</button>
+                                    <button type="button" data-delete-order-no class="px-2 py-1 text-xs text-slate-600 cursor-pointer">No</button>
+                                  ` : `<button type="button" data-delete-order="${esc(item.id)}" class="px-2 py-1 text-xs text-red-700 hover:bg-red-50 rounded cursor-pointer">Eliminar</button>`}
+                                </div>
+                              </td>
+                            ` : ''}
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `}
+            </section>
+          </div>
+        `;
+      }
+
+      function renderUsersTab() {
+        return `
+          <div class="space-y-6">
+            <section class="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
+              <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Crear nueva cuenta de acceso</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Crea usuarios con nombre de usuario o correo y contraseña sin cerrar tu sesión actual.</p>
+                </div>
+                <div class="grid grid-cols-2 sm:inline-flex gap-1 p-1 bg-slate-100 rounded-lg w-full sm:w-auto">
+                  <button type="button" data-account-mode="username" class="min-h-[38px] sm:min-h-0 px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${state.accountMode === 'username' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Nombre de usuario</button>
+                  <button type="button" data-account-mode="email" class="min-h-[38px] sm:min-h-0 px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${state.accountMode === 'email' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Correo electrónico</button>
+                </div>
+              </div>
+
+              ${state.userError ? `<div class="mt-4 p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">${esc(state.userError)}</div>` : ''}
+              ${state.userNotice ? `<div class="mt-4 p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-800">${esc(state.userNotice)}</div>` : ''}
+
+              <form id="create-user-form" class="mt-4 space-y-4">
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Nombre visible</label>
+                    <input id="new-user-name" type="text" required maxlength="80" placeholder="ej. Laura Martínez"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">${state.accountMode === 'username' ? 'Nombre de usuario' : 'Correo electrónico'}</label>
+                    <input id="new-user-id" type="${state.accountMode === 'email' ? 'email' : 'text'}" required maxlength="${state.accountMode === 'username' ? '60' : '150'}" placeholder="${state.accountMode === 'username' ? 'ej. laura.oficina' : 'ej. laura@empresa.com'}"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Contraseña (mín. 6)</label>
+                    <input id="new-user-pass" type="password" required minlength="6" placeholder="••••••••"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Permisos</label>
+                    <select id="new-user-role" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      <option value="user">Usuario (solo añadir y ver)</option>
+                      <option value="admin">Administrador (confirmar y editar)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="flex justify-end">
+                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer">
+                    Crear cuenta
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section class="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div class="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+                <h2 class="text-base font-bold text-slate-900">Cuentas registradas</h2>
+                <span class="font-mono text-xs text-slate-500 tabular-nums">${state.users.length} cuentas</span>
+              </div>
+              <div class="divide-y divide-slate-200">
+                ${state.users.map((u) => {
+                  const access = (u.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`) ? u.username : u.loginEmail;
+                  const isSelf = u.uid === state.profile.uid;
+                  return `
+                    <div class="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <div>
+                        <div class="font-medium text-sm text-slate-900">
+                          ${esc(u.displayName)}${u.isPrimary ? ' <span class="text-xs text-blue-700">· Cuenta principal</span>' : ''}
+                        </div>
+                        <div class="text-xs text-slate-500 font-mono mt-0.5">
+                          ${esc(access)} · ${u.role === 'admin' ? 'Administrador' : 'Usuario'} · ${u.active ? 'Activo' : 'Desactivado'}
+                        </div>
+                      </div>
+                      ${u.isPrimary ? `<span class="text-xs text-slate-400">Protegida</span>` : `
+                        <div class="flex flex-wrap gap-2">
+                          <button type="button" data-toggle-role="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">
+                            ${u.role === 'admin' ? 'Pasar a Usuario' : 'Hacer Admin'}
+                          </button>
+                          <button type="button" data-toggle-active="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">
+                            ${u.active ? 'Desactivar' : 'Activar'}
+                          </button>
+                          ${!isSelf ? (state.confirmDeleteUserId === u.uid ? `
+                            <button type="button" data-delete-user-yes="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs font-semibold text-white bg-red-700 rounded-lg cursor-pointer">Quitar</button>
+                            <button type="button" data-delete-user-no class="min-h-[38px] px-2 text-xs text-slate-600 cursor-pointer">No</button>
+                          ` : `<button type="button" data-delete-user="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs text-red-700 border border-slate-300 rounded-lg cursor-pointer">Eliminar</button>`) : ''}
+                        </div>
+                      `}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </section>
+          </div>
+        `;
+      }
+
+      function renderEditModal() {
+        const order = state.orders.find((o) => o.id === state.editingOrderId);
+        if (!order) return '';
+        const showOrderedAt = order.status === 'pedido' || order.status === 'recibido';
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+              <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Editar pedido y fechas</h3>
+                  <p class="text-xs text-slate-500">Solicitado por ${esc(order.requestedByName)}</p>
+                </div>
+                <button id="close-edit-modal" type="button" class="px-2 py-1 text-sm text-slate-500 hover:text-slate-900 cursor-pointer">✕</button>
+              </div>
+              <form id="edit-order-form" class="space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Artículo</label>
+                    <input id="edit-product" type="text" required maxlength="160" value="${esc(order.productName)}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Cantidad</label>
+                    <input id="edit-qty" type="text" required maxlength="40" value="${esc(order.quantity)}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Categoría</label>
+                    <select id="edit-cat" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      ${CATEGORIES.map((c) => `<option value="${esc(c)}" ${order.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Prioridad</label>
+                    <select id="edit-prio" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      <option value="normal" ${order.priority === 'normal' ? 'selected' : ''}>Normal</option>
+                      <option value="urgente" ${order.priority === 'urgente' ? 'selected' : ''}>Urgente</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Estado</label>
+                    <select id="edit-status" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
+                      <option value="pendiente" ${order.status === 'pendiente' ? 'selected' : ''}>Pendiente</option>
+                      <option value="pedido" ${order.status === 'pedido' ? 'selected' : ''}>Pedido</option>
+                      <option value="recibido" ${order.status === 'recibido' ? 'selected' : ''}>Recibido</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Fecha y hora de solicitud</label>
+                    <input id="edit-req-at" type="datetime-local" required value="${esc(toDatetimeLocal(order.requestedAt))}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  </div>
+                  <div id="edit-ordered-wrap" class="${showOrderedAt ? '' : 'hidden'}">
+                    <label class="block text-xs font-medium text-slate-700 mb-1">Fecha y hora en que se pidió</label>
+                    <input id="edit-ord-at" type="datetime-local" value="${esc(toDatetimeLocal(order.orderedAt))}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-700 mb-1">Notas</label>
+                  <textarea id="edit-notes" rows="2" maxlength="500" class="w-full px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-lg">${esc(order.notes)}</textarea>
+                </div>
+                <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
+                  <button id="cancel-edit-modal" type="button" class="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
+                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer">Guardar cambios</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      function render() {
+        if (!state.authReady || (state.authUser && state.profileLoading)) {
+          $app.innerHTML = `<div class="min-h-screen flex items-center justify-center p-6 text-sm text-slate-600">Cargando sesión...</div>`;
+          return;
+        }
+        if (!state.authUser) {
+          $app.innerHTML = renderLogin();
+          bindEvents();
+          return;
+        }
+        if (state.unauthorized || !state.profile) {
+          $app.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center p-6">
+              <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <h2 class="text-lg font-bold text-slate-900">Acceso no autorizado</h2>
+                <p class="text-sm text-slate-600">La cuenta <span class="font-mono">${esc(state.authUser.email)}</span> no está activa o no fue dada de alta por un administrador.</p>
+                <button id="logout-btn" type="button" class="min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg cursor-pointer">Cerrar sesión</button>
+              </div>
+            </div>
+          `;
+          bindEvents();
+          return;
+        }
+
+        const admin = isAdmin();
+        $app.innerHTML = `
+          <header class="bg-white border-b border-slate-200">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-4 md:gap-8">
+              <span class="text-base md:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap font-display">Central de Pedidos</span>
+              <nav class="hidden md:flex items-center gap-6 text-sm font-medium">
+                <button type="button" data-tab="orders" class="py-1 border-b-2 cursor-pointer ${state.activeTab === 'orders' ? 'border-blue-700 text-slate-900' : 'border-transparent text-slate-600'}">Pedidos</button>
+                ${admin ? `<button type="button" data-tab="users" class="py-1 border-b-2 cursor-pointer ${state.activeTab === 'users' ? 'border-blue-700 text-slate-900' : 'border-transparent text-slate-600'}">Cuentas</button>` : ''}
+              </nav>
+              <button id="logout-btn" type="button" class="min-h-[40px] px-3 md:px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">
+                <span class="hidden sm:inline">Cerrar sesión</span>
+                <span class="sm:hidden">Salir</span>
+              </button>
+            </div>
+          </header>
+
+          <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-8 space-y-5">
+            ${admin ? `
+              <div class="md:hidden grid grid-cols-2 gap-1 p-1 bg-slate-200/70 rounded-xl">
+                <button type="button" data-tab="orders" class="min-h-[42px] text-xs font-semibold rounded-lg cursor-pointer ${state.activeTab === 'orders' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Pedidos</button>
+                <button type="button" data-tab="users" class="min-h-[42px] text-xs font-semibold rounded-lg cursor-pointer ${state.activeTab === 'users' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Cuentas</button>
+              </div>
+            ` : ''}
+
+            <div>
+              <h1 class="text-xl sm:text-2xl font-bold text-slate-900">${state.activeTab === 'orders' ? 'Listado compartido de pedidos' : 'Gestión de usuarios y permisos'}</h1>
+              <div class="mt-1 text-xs text-slate-500">
+                Sesión: ${esc(state.profile.displayName)} · <span class="font-medium text-slate-700">${state.profile.isPrimary ? 'Administrador principal' : admin ? 'Administrador' : 'Usuario estándar'}</span>
+              </div>
+            </div>
+
+            ${state.activeTab === 'orders' ? renderOrdersTab() : renderUsersTab()}
+          </main>
+          ${state.editingOrderId ? renderEditModal() : ''}
+        `;
+        bindEvents();
+      }
+
+      function bindEvents() {
+        document.getElementById('login-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          state.loginError = '';
+          const id = document.getElementById('login-id').value;
+          const pass = document.getElementById('login-pass').value;
+          try {
+            await signInWithEmailAndPassword(auth, resolveLoginEmail(id), pass);
+          } catch (err) {
+            state.loginError = err.code === 'auth/operation-not-allowed'
+              ? 'Activa "Correo electrónico/contraseña" en Firebase Console > Authentication > Sign-in method.'
+              : 'Usuario, correo o contraseña incorrectos.';
+            render();
+          }
+        });
+
+        document.getElementById('google-login-btn')?.addEventListener('click', async () => {
+          state.loginError = '';
+          try {
+            const provider = new GoogleAuthProvider();
+            provider.setCustomParameters({ prompt: 'select_account' });
+            await signInWithPopup(auth, provider);
+          } catch (err) {
+            state.loginError = err.code === 'auth/unauthorized-domain'
+              ? 'Añade este dominio en Firebase Console > Authentication > Settings > Dominios autorizados.'
+              : 'No se pudo iniciar sesión con Google.';
+            render();
+          }
+        });
+
+        document.getElementById('logout-btn')?.addEventListener('click', () => signOut(auth));
+
+        document.querySelectorAll('[data-tab]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.activeTab = btn.getAttribute('data-tab');
+            render();
+          });
+        });
+
+        const $prodInput = document.getElementById('order-product');
+        $prodInput?.addEventListener('input', (e) => {
+          state.productDraft = e.target.value;
+          const term = state.productDraft.trim().toLowerCase();
+          const $warn = document.getElementById('dupe-warning');
+          if (!$warn) return;
+          const dupes = term.length >= 3
+            ? state.orders.filter((o) => o.status !== 'recibido' && (o.productName || '').toLowerCase().includes(term)).slice(0, 3)
+            : [];
+          if (dupes.length === 0) {
+            $warn.classList.add('hidden');
+          } else {
+            $warn.classList.remove('hidden');
+            $warn.innerHTML = `<div class="font-semibold">Posible artículo ya registrado en el listado:</div><ul class="pl-4 list-disc space-y-0.5 text-amber-800">${dupes.map((m) => `<li>${esc(m.productName)} (${esc(m.quantity)}) — ${m.status === 'pendiente' ? 'Pendiente' : 'Pedido'} · por ${esc(m.requestedByName)} el ${esc(formatTs(m.requestedAt))}</li>`).join('')}</ul>`;
+          }
+        });
+
+        document.getElementById('add-order-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          state.orderError = '';
+          state.orderNotice = '';
+          const productName = document.getElementById('order-product').value.trim().slice(0, 160);
+          const quantity = document.getElementById('order-qty').value.trim().slice(0, 40);
+          const category = document.getElementById('order-cat').value;
+          const priority = document.getElementById('order-prio').value;
+          const notes = document.getElementById('order-notes').value.trim().slice(0, 500);
+          if (!productName || !quantity) return;
+          try {
+            await addDoc(collection(db, 'orders'), {
+              productName,
+              quantity,
+              category,
+              priority,
+              notes,
+              status: 'pendiente',
+              requestedByUid: state.profile.uid,
+              requestedByName: state.profile.displayName.slice(0, 80),
+              requestedAt: serverTimestamp(),
+              orderedAt: null,
+              orderedByUid: null,
+              orderedByName: null,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            });
+            state.productDraft = '';
+            state.orderNotice = 'Artículo añadido con fecha y hora registradas.';
+            render();
+          } catch (err) {
+            state.orderError = err.message;
+            render();
+          }
+        });
+
+        document.querySelectorAll('[data-status-filter]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.statusFilter = btn.getAttribute('data-status-filter');
+            render();
+          });
+        });
+
+        document.getElementById('filter-category')?.addEventListener('change', (e) => {
+          state.categoryFilter = e.target.value;
+          render();
+        });
+
+        document.getElementById('search-orders')?.addEventListener('input', (e) => {
+          const pos = e.target.selectionStart;
+          state.searchQuery = e.target.value;
+          render();
+          const input = document.getElementById('search-orders');
+          if (input) { input.focus(); input.setSelectionRange(pos, pos); }
+        });
+
+        document.querySelectorAll('[data-select-order]').forEach((cb) => {
+          cb.addEventListener('change', () => {
+            const id = cb.getAttribute('data-select-order');
+            if (cb.checked) state.selectedIds.add(id);
+            else state.selectedIds.delete(id);
+            render();
+          });
+        });
+
+        document.getElementById('select-all-pending')?.addEventListener('change', (e) => {
+          const ids = getFilteredOrders().filter((o) => o.status === 'pendiente').map((o) => o.id);
+          if (e.target.checked) ids.forEach((id) => state.selectedIds.add(id));
+          else ids.forEach((id) => state.selectedIds.delete(id));
+          render();
+        });
+
+        document.getElementById('batch-confirm-btn')?.addEventListener('click', async () => {
+          try {
+            const batch = writeBatch(db);
+            for (const id of state.selectedIds) {
+              batch.update(doc(db, 'orders', id), {
+                status: 'pedido',
+                orderedAt: serverTimestamp(),
+                orderedByUid: state.profile.uid,
+                orderedByName: state.profile.displayName.slice(0, 80),
+                updatedAt: serverTimestamp()
+              });
+            }
+            await batch.commit();
+            state.selectedIds.clear();
+            state.orderError = '';
+            render();
+          } catch (err) {
+            state.orderError = err.message;
+            render();
+          }
+        });
+
+        document.querySelectorAll('[data-confirm-order]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.getAttribute('data-confirm-order');
+            try {
+              await updateDoc(doc(db, 'orders', id), {
+                status: 'pedido',
+                orderedAt: serverTimestamp(),
+                orderedByUid: state.profile.uid,
+                orderedByName: state.profile.displayName.slice(0, 80),
+                updatedAt: serverTimestamp()
+              });
+              state.selectedIds.delete(id);
+            } catch (err) {
+              state.orderError = err.message;
+              render();
+            }
+          });
+        });
+
+        document.querySelectorAll('[data-receive-order]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.getAttribute('data-receive-order');
+            const item = state.orders.find((o) => o.id === id);
+            try {
+              await updateDoc(doc(db, 'orders', id), {
+                status: 'recibido',
+                orderedAt: item?.orderedAt || serverTimestamp(),
+                orderedByUid: item?.orderedByUid || state.profile.uid,
+                orderedByName: item?.orderedByName || state.profile.displayName.slice(0, 80),
+                updatedAt: serverTimestamp()
+              });
+            } catch (err) {
+              state.orderError = err.message;
+              render();
+            }
+          });
+        });
+
+        document.querySelectorAll('[data-edit-order]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.editingOrderId = btn.getAttribute('data-edit-order');
+            render();
+          });
+        });
+
+        document.getElementById('close-edit-modal')?.addEventListener('click', () => {
+          state.editingOrderId = null;
+          render();
+        });
+        document.getElementById('cancel-edit-modal')?.addEventListener('click', () => {
+          state.editingOrderId = null;
+          render();
+        });
+
+        document.getElementById('edit-status')?.addEventListener('change', (e) => {
+          const wrap = document.getElementById('edit-ordered-wrap');
+          if (!wrap) return;
+          if (e.target.value === 'pedido' || e.target.value === 'recibido') wrap.classList.remove('hidden');
+          else wrap.classList.add('hidden');
+        });
+
+        document.getElementById('edit-order-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const order = state.orders.find((o) => o.id === state.editingOrderId);
+          if (!order) return;
+          const productName = document.getElementById('edit-product').value.trim().slice(0, 160);
+          const quantity = document.getElementById('edit-qty').value.trim().slice(0, 40);
+          if (!productName || !quantity) return;
+          const status = document.getElementById('edit-status').value;
+          const rawReq = new Date(document.getElementById('edit-req-at').value);
+          const rawOrd = new Date(document.getElementById('edit-ord-at').value);
+          const safeReq = Number.isNaN(rawReq.getTime()) ? new Date() : rawReq;
+          const safeOrd = Number.isNaN(rawOrd.getTime()) ? new Date() : rawOrd;
+          const isOrdered = status === 'pedido' || status === 'recibido';
+          try {
+            await updateDoc(doc(db, 'orders', order.id), {
+              productName,
+              quantity,
+              category: document.getElementById('edit-cat').value,
+              priority: document.getElementById('edit-prio').value,
+              notes: document.getElementById('edit-notes').value.trim().slice(0, 500),
+              status,
+              requestedAt: Timestamp.fromDate(safeReq),
+              orderedAt: isOrdered ? Timestamp.fromDate(safeOrd) : null,
+              orderedByUid: isOrdered ? (order.orderedByUid || state.profile.uid) : null,
+              orderedByName: isOrdered ? (order.orderedByName || state.profile.displayName.slice(0, 80)) : null,
+              updatedAt: serverTimestamp()
+            });
+            state.editingOrderId = null;
+            state.orderError = '';
+            render();
+          } catch (err) {
+            state.orderError = err.message;
+            state.editingOrderId = null;
+            render();
+          }
+        });
+
+        document.querySelectorAll('[data-delete-order]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.confirmDeleteOrderId = btn.getAttribute('data-delete-order');
+            render();
+          });
+        });
+        document.querySelectorAll('[data-delete-order-no]').forEach((btn) => {
+          btn.addEventListener('click', () => { state.confirmDeleteOrderId = null; render(); });
+        });
+        document.querySelectorAll('[data-delete-order-yes]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.getAttribute('data-delete-order-yes');
+            try {
+              await deleteDoc(doc(db, 'orders', id));
+              state.confirmDeleteOrderId = null;
+            } catch (err) {
+              state.orderError = err.message;
+              state.confirmDeleteOrderId = null;
+              render();
+            }
+          });
+        });
+
+        document.getElementById('export-csv-btn')?.addEventListener('click', () => {
+          const rows = getFilteredOrders();
+          const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+          const lines = [
+            ['Artículo', 'Cantidad', 'Categoría', 'Prioridad', 'Estado', 'Solicitado por', 'Fecha solicitud', 'Confirmado por', 'Fecha pedido', 'Notas'].map(q).join(';'),
+            ...rows.map((o) => [
+              q(o.productName), q(o.quantity), q(o.category), q(o.priority), q(o.status),
+              q(o.requestedByName), q(formatTs(o.requestedAt)), q(o.orderedByName || ''),
+              q(formatTs(o.orderedAt)), q(o.notes)
+            ].join(';'))
+          ];
+          const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `pedidos_${new Date().toISOString().slice(0, 10)}.csv`;
+          a.click();
+          URL.revokeObjectURL(url);
+        });
+
+        document.querySelectorAll('[data-account-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.accountMode = btn.getAttribute('data-account-mode');
+            state.userError = '';
+            render();
+          });
+        });
+
+        document.getElementById('create-user-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          state.userError = '';
+          state.userNotice = '';
+          const displayName = document.getElementById('new-user-name').value.trim().slice(0, 80);
+          const rawId = document.getElementById('new-user-id').value.trim().toLowerCase();
+          const pass = document.getElementById('new-user-pass').value;
+          const role = document.getElementById('new-user-role').value;
+          if (!displayName) {
+            state.userError = 'Introduce un nombre visible.';
+            render();
+            return;
+          }
+          if (state.accountMode === 'username' && !/^[a-zA-Z0-9._-]{2,60}$/.test(rawId)) {
+            state.userError = 'El nombre de usuario debe tener entre 2 y 60 caracteres (solo letras, números, puntos, guiones o guion bajo).';
+            render();
+            return;
+          }
+          const loginEmail = resolveLoginEmail(rawId);
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginEmail)) {
+            state.userError = 'Introduce un correo electrónico válido.';
+            render();
+            return;
+          }
+          const username = state.accountMode === 'username' ? rawId : extractUsername(loginEmail);
+          try {
+            const cred = await createUserWithEmailAndPassword(secondaryAuth, loginEmail, pass);
+            const newUid = cred.user.uid;
+            await signOut(secondaryAuth);
+            await setDoc(doc(db, 'users', newUid), {
+              uid: newUid,
+              displayName,
+              username,
+              loginEmail,
+              role,
+              isPrimary: false,
+              active: true,
+              createdByUid: state.profile.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            });
+            state.userNotice = `Cuenta creada. Ya puede entrar con "${rawId}".`;
+            render();
+          } catch (err) {
+            state.userError = err.code === 'auth/operation-not-allowed'
+              ? 'Activa "Correo electrónico/contraseña" en Firebase Console > Authentication > Sign-in method.'
+              : err.code === 'auth/email-already-in-use'
+                ? 'Ese usuario o correo ya existe.'
+                : err.message;
+            render();
+          }
+        });
+
+        document.querySelectorAll('[data-toggle-role]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-toggle-role');
+            const u = state.users.find((x) => x.uid === uid);
+            if (!u || u.isPrimary) return;
+            try {
+              await updateDoc(doc(db, 'users', uid), {
+                displayName: u.displayName,
+                role: u.role === 'admin' ? 'user' : 'admin',
+                active: u.active,
+                updatedAt: serverTimestamp()
+              });
+            } catch (err) {
+              state.userError = err.message;
+              render();
+            }
+          });
+        });
+
+        document.querySelectorAll('[data-toggle-active]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-toggle-active');
+            const u = state.users.find((x) => x.uid === uid);
+            if (!u || u.isPrimary) return;
+            try {
+              await updateDoc(doc(db, 'users', uid), {
+                displayName: u.displayName,
+                role: u.role,
+                active: !u.active,
+                updatedAt: serverTimestamp()
+              });
+            } catch (err) {
+              state.userError = err.message;
+              render();
+            }
+          });
+        });
+
+        document.querySelectorAll('[data-delete-user]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.confirmDeleteUserId = btn.getAttribute('data-delete-user');
+            render();
+          });
+        });
+        document.querySelectorAll('[data-delete-user-no]').forEach((btn) => {
+          btn.addEventListener('click', () => { state.confirmDeleteUserId = null; render(); });
+        });
+        document.querySelectorAll('[data-delete-user-yes]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-delete-user-yes');
+            try {
+              await deleteDoc(doc(db, 'users', uid));
+              state.confirmDeleteUserId = null;
+            } catch (err) {
+              state.userError = err.message;
+              state.confirmDeleteUserId = null;
+              render();
+            }
+          });
+        });
+      }
+
+      render();
+    </script>
+  </body>
+</html>

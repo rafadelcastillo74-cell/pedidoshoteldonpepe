@@ -37,6 +37,7 @@
         getFirestore,
         collection,
         doc,
+        getDoc,
         setDoc,
         addDoc,
         updateDoc,
@@ -63,7 +64,7 @@
 
       const PRIMARY_ADMIN_EMAIL = 'rafamalmo74@gmail.com';
       const SYNTHETIC_DOMAIN = 'pedidos.local';
-      const CATEGORIES = ['General', 'Oficina', 'Almacén', 'Informática', 'Limpieza', 'Ferretería', 'Otros'];
+      const DEFAULT_CATEGORIES = ['General', 'Oficina', 'Almacén', 'Informática', 'Limpieza', 'Ferretería', 'Otros'];
 
       const app = initializeApp(firebaseConfig);
       const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -80,16 +81,31 @@
         activeTab: 'orders',
         orders: [],
         ordersLoading: true,
+        categories: [...DEFAULT_CATEGORIES],
+        selectedCategory: DEFAULT_CATEGORIES[0],
         users: [],
         usersLoading: true,
         statusFilter: 'todos',
         categoryFilter: 'todas',
         searchQuery: '',
         productDraft: '',
+        draftPhotoDataUrl: null,
+        draftPhotoInfo: '',
+        compressingPhoto: false,
         selectedIds: new Set(),
         confirmDeleteOrderId: null,
         confirmDeleteUserId: null,
         editingOrderId: null,
+        editPhotoDataUrl: null,
+        editPhotoInfo: '',
+        editCompressingPhoto: false,
+        managingCategories: false,
+        catDraftItems: [],
+        catEditingIndex: null,
+        catPendingRenames: {},
+        catError: '',
+        catSaving: false,
+        lightboxOrderId: null,
         accountMode: 'username',
         loginError: '',
         loginNotice: '',
@@ -99,6 +115,7 @@
         userError: '',
         unsubProfile: null,
         unsubOrders: null,
+        unsubCategories: null,
         unsubUsers: null
       };
 
@@ -139,12 +156,82 @@
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
       }
 
+      function formatFileSize(bytes) {
+        if (bytes < 1024) return `${bytes} B`;
+        const kb = bytes / 1024;
+        if (kb < 1024) return `${Math.round(kb)} KB`;
+        return `${(kb / 1024).toFixed(1)} MB`;
+      }
+
+      async function compressOrderPhoto(file) {
+        if (!file || !file.type.startsWith('image/')) {
+          throw new Error('Selecciona una imagen válida (JPG, PNG, WebP...).');
+        }
+        const loaded = typeof createImageBitmap === 'function'
+          ? await createImageBitmap(file).then((bmp) => ({
+              width: bmp.width,
+              height: bmp.height,
+              draw: (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h),
+              cleanup: () => bmp.close()
+            }))
+          : await new Promise((resolve, reject) => {
+              const url = URL.createObjectURL(file);
+              const img = new Image();
+              img.onload = () => resolve({
+                width: img.naturalWidth || img.width,
+                height: img.naturalHeight || img.height,
+                draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+                cleanup: () => URL.revokeObjectURL(url)
+              });
+              img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('No se pudo leer la foto.')); };
+              img.src = url;
+            });
+
+        try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          const attempts = [
+            { maxDim: 720, quality: 0.72 },
+            { maxDim: 720, quality: 0.56 },
+            { maxDim: 600, quality: 0.48 },
+            { maxDim: 480, quality: 0.42 },
+            { maxDim: 380, quality: 0.35 }
+          ];
+          let best = '';
+          for (const a of attempts) {
+            const scale = Math.min(1, a.maxDim / Math.max(loaded.width, loaded.height, 1));
+            const w = Math.max(1, Math.round(loaded.width * scale));
+            const h = Math.max(1, Math.round(loaded.height * scale));
+            canvas.width = w;
+            canvas.height = h;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            loaded.draw(ctx, w, h);
+            best = canvas.toDataURL('image/jpeg', a.quality);
+            if (best.length <= 115000) {
+              const idx = best.indexOf(',');
+              const bytes = Math.round(((best.length - idx - 1) * 3) / 4);
+              return { dataUrl: best, originalBytes: file.size, compressedBytes: bytes };
+            }
+          }
+          if (best.length <= 120000) {
+            const idx = best.indexOf(',');
+            const bytes = Math.round(((best.length - idx - 1) * 3) / 4);
+            return { dataUrl: best, originalBytes: file.size, compressedBytes: bytes };
+          }
+          throw new Error('La imagen sigue siendo muy pesada tras comprimirla. Prueba con otra.');
+        } finally {
+          loaded.cleanup();
+        }
+      }
+
       function isAdmin() {
         return Boolean(state.profile && (state.profile.role === 'admin' || state.profile.isPrimary));
       }
 
       function cleanupDataListeners() {
         if (state.unsubOrders) { state.unsubOrders(); state.unsubOrders = null; }
+        if (state.unsubCategories) { state.unsubCategories(); state.unsubCategories = null; }
         if (state.unsubUsers) { state.unsubUsers(); state.unsubUsers = null; }
       }
 
@@ -166,6 +253,8 @@
               return tB - tA;
             });
             state.orders = items;
+            const validPending = new Set(items.filter((o) => o.status === 'pendiente').map((o) => o.id));
+            state.selectedIds = new Set([...state.selectedIds].filter((id) => validPending.has(id)));
             state.ordersLoading = false;
             render();
           },
@@ -174,6 +263,34 @@
             state.orderError = `Error leyendo pedidos: ${err.message}`;
             render();
           }
+        );
+
+        state.unsubCategories = onSnapshot(
+          doc(db, 'settings', 'categories'),
+          (snap) => {
+            if (snap.exists()) {
+              const raw = snap.data()?.items;
+              if (Array.isArray(raw)) {
+                const valid = raw
+                  .filter((x) => typeof x === 'string' && x.trim().length > 0)
+                  .map((x) => x.trim().slice(0, 50));
+                if (valid.length > 0) {
+                  state.categories = valid;
+                  if (!valid.includes(state.selectedCategory)) {
+                    state.selectedCategory = valid[0];
+                  }
+                  render();
+                  return;
+                }
+              }
+            }
+            state.categories = [...DEFAULT_CATEGORIES];
+            if (!state.categories.includes(state.selectedCategory)) {
+              state.selectedCategory = state.categories[0];
+            }
+            render();
+          },
+          () => {}
         );
 
         if (isAdmin()) {
@@ -445,9 +562,12 @@
                       class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
                   </div>
                   <div class="md:col-span-3">
-                    <label for="order-cat" class="block text-xs font-medium text-slate-700 mb-1">Categoría</label>
+                    <div class="flex items-center justify-between mb-1">
+                      <label for="order-cat" class="block text-xs font-medium text-slate-700">Categoría</label>
+                      ${admin ? `<button type="button" data-open-categories class="text-xs font-medium text-blue-700 hover:underline cursor-pointer">Editar</button>` : ''}
+                    </div>
                     <select id="order-cat" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
-                      ${CATEGORIES.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+                      ${state.categories.map((c) => `<option value="${esc(c)}" ${state.selectedCategory === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
                     </select>
                   </div>
                   <div class="md:col-span-2">
@@ -472,10 +592,33 @@
                     <input id="order-notes" type="text" maxlength="500" placeholder="Proveedor habitual, enlace o detalle adicional..."
                       class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700" />
                   </div>
-                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer whitespace-nowrap">
-                    + Agregar al pedido
-                  </button>
+                  <div class="flex flex-col sm:flex-row gap-2.5 sm:items-center">
+                    <div class="grid grid-cols-2 sm:flex gap-2">
+                      <input id="order-camera-input" type="file" accept="image/*" capture="environment" class="sr-only" />
+                      <label for="order-camera-input" class="min-h-[44px] inline-flex items-center justify-center px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">
+                        ${state.compressingPhoto ? 'Comprimiendo...' : 'Cámara'}
+                      </label>
+                      <input id="order-photo-input" type="file" accept="image/*" class="sr-only" />
+                      <label for="order-photo-input" class="min-h-[44px] inline-flex items-center justify-center px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">
+                        Archivo / Galería
+                      </label>
+                    </div>
+                    <button type="submit" ${state.compressingPhoto ? 'disabled' : ''} class="w-full sm:w-auto min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap">
+                      + Agregar al pedido
+                    </button>
+                  </div>
                 </div>
+
+                ${state.draftPhotoDataUrl ? `
+                  <div class="flex items-center gap-3 p-2.5 rounded-lg border border-slate-200 bg-slate-50">
+                    <img src="${esc(state.draftPhotoDataUrl)}" alt="Vista previa" class="w-12 h-12 rounded-md object-cover border border-slate-200 shrink-0" />
+                    <div class="min-w-0 flex-1">
+                      <p class="text-xs font-medium text-slate-900">Foto lista para subir</p>
+                      ${state.draftPhotoInfo ? `<p class="text-xs text-slate-500 font-mono">${esc(state.draftPhotoInfo)}</p>` : ''}
+                    </div>
+                    <button id="clear-draft-photo" type="button" class="min-h-[36px] px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md cursor-pointer">Quitar</button>
+                  </div>
+                ` : ''}
 
                 ${state.orderError ? `<p class="text-xs text-red-700">${esc(state.orderError)}</p>` : ''}
                 ${state.orderNotice ? `<p class="text-xs text-emerald-700 font-medium">${esc(state.orderNotice)}</p>` : ''}
@@ -499,10 +642,13 @@
                     `).join('')}
                   </div>
 
-                  <select id="filter-category" class="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3 py-1.5 text-base sm:text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700">
-                    <option value="todas" ${state.categoryFilter === 'todas' ? 'selected' : ''}>Todas las categorías</option>
-                    ${CATEGORIES.map((c) => `<option value="${esc(c)}" ${state.categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-                  </select>
+                  <div class="flex items-center gap-2 w-full sm:w-auto">
+                    <select id="filter-category" class="flex-1 sm:flex-none min-h-[42px] sm:min-h-0 px-3 py-1.5 text-base sm:text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700">
+                      <option value="todas" ${state.categoryFilter === 'todas' ? 'selected' : ''}>Todas las categorías</option>
+                      ${Array.from(new Set([...state.categories, ...state.orders.map((o) => o.category).filter(Boolean)])).map((c) => `<option value="${esc(c)}" ${state.categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                    </select>
+                    ${admin ? `<button type="button" data-open-categories class="min-h-[42px] sm:min-h-0 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">Categorías</button>` : ''}
+                  </div>
                 </div>
 
                 <div class="flex flex-col sm:flex-row sm:items-center gap-2.5">
@@ -539,6 +685,7 @@
                         <div class="flex items-start justify-between gap-3">
                           <div class="flex items-start gap-2.5 min-w-0">
                             ${admin && pending ? `<input type="checkbox" data-select-order="${esc(item.id)}" ${state.selectedIds.has(item.id) ? 'checked' : ''} class="mt-1 h-4 w-4 rounded border-slate-300" />` : ''}
+                            ${item.photoDataUrl ? `<button type="button" data-view-photo="${esc(item.id)}" class="shrink-0 rounded-lg overflow-hidden border border-slate-200 cursor-pointer"><img src="${esc(item.photoDataUrl)}" alt="${esc(item.productName)}" class="w-12 h-12 object-cover" /></button>` : ''}
                             <div class="min-w-0">
                               <div class="font-semibold text-sm text-slate-900">${esc(item.productName)}</div>
                               <div class="mt-0.5 text-xs text-slate-500">
@@ -604,9 +751,14 @@
                           <tr class="hover:bg-slate-50/80 align-top">
                             ${admin ? `<td class="py-3.5 pl-6 pr-2">${pending ? `<input type="checkbox" data-select-order="${esc(item.id)}" ${state.selectedIds.has(item.id) ? 'checked' : ''} class="mt-0.5 rounded border-slate-300 cursor-pointer" />` : ''}</td>` : ''}
                             <td class="py-3.5 ${admin ? 'px-3' : 'pl-6 pr-3'} min-w-[240px]">
-                              <div class="font-medium text-slate-900">${esc(item.productName)}</div>
-                              <div class="mt-0.5 text-xs text-slate-500">
-                                ${esc(item.category)}${item.priority === 'urgente' ? ' · <span class="font-semibold text-red-700">Urgente</span>' : ''}${item.notes ? ` · <span class="text-slate-600">${esc(item.notes)}</span>` : ''}
+                              <div class="flex items-start gap-3">
+                                ${item.photoDataUrl ? `<button type="button" data-view-photo="${esc(item.id)}" class="shrink-0 rounded-lg overflow-hidden border border-slate-200 cursor-pointer"><img src="${esc(item.photoDataUrl)}" alt="${esc(item.productName)}" class="w-11 h-11 object-cover" /></button>` : ''}
+                                <div class="min-w-0">
+                                  <div class="font-medium text-slate-900">${esc(item.productName)}</div>
+                                  <div class="mt-0.5 text-xs text-slate-500">
+                                    ${esc(item.category)}${item.priority === 'urgente' ? ' · <span class="font-semibold text-red-700">Urgente</span>' : ''}${item.notes ? ` · <span class="text-slate-600">${esc(item.notes)}</span>` : ''}
+                                  </div>
+                                </div>
                               </div>
                             </td>
                             <td class="py-3.5 px-3 font-medium text-slate-900 tabular-nums whitespace-nowrap">${esc(item.quantity)}</td>
@@ -773,7 +925,7 @@
                   <div>
                     <label class="block text-xs font-medium text-slate-700 mb-1">Categoría</label>
                     <select id="edit-cat" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg bg-white">
-                      ${CATEGORIES.map((c) => `<option value="${esc(c)}" ${order.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                      ${(state.categories.includes(order.category) ? state.categories : [order.category, ...state.categories]).map((c) => `<option value="${esc(c)}" ${order.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
                     </select>
                   </div>
                   <div>
@@ -806,11 +958,97 @@
                   <label class="block text-xs font-medium text-slate-700 mb-1">Notas</label>
                   <textarea id="edit-notes" rows="2" maxlength="500" class="w-full px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-lg">${esc(order.notes)}</textarea>
                 </div>
+                <div class="space-y-2">
+                  <label class="block text-xs font-medium text-slate-700">Fotografía del artículo (opcional)</label>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <input id="edit-camera-input" type="file" accept="image/*" capture="environment" class="sr-only" />
+                    <label for="edit-camera-input" class="min-h-[40px] inline-flex items-center px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer">
+                      ${state.editCompressingPhoto ? 'Comprimiendo...' : 'Cámara'}
+                    </label>
+                    <input id="edit-photo-input" type="file" accept="image/*" class="sr-only" />
+                    <label for="edit-photo-input" class="min-h-[40px] inline-flex items-center px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer">
+                      Archivo / Galería
+                    </label>
+                    ${state.editPhotoDataUrl ? `<button id="edit-clear-photo" type="button" class="min-h-[40px] px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 hover:bg-red-50 rounded-lg cursor-pointer">Quitar foto</button>` : ''}
+                    ${state.editPhotoInfo ? `<span class="text-xs font-mono text-slate-500">${esc(state.editPhotoInfo)}</span>` : ''}
+                  </div>
+                  ${state.editPhotoDataUrl ? `<img src="${esc(state.editPhotoDataUrl)}" alt="Foto del pedido" class="w-24 h-24 rounded-lg object-cover border border-slate-200" />` : ''}
+                </div>
                 <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
                   <button id="cancel-edit-modal" type="button" class="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
-                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer">Guardar cambios</button>
+                  <button type="submit" ${state.editCompressingPhoto ? 'disabled' : ''} class="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer">Guardar cambios</button>
                 </div>
               </form>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderCategoriesModal() {
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[90vh] flex flex-col">
+              <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Editar categorías</h3>
+                  <p class="text-xs text-slate-500 mt-0.5">Los cambios se aplican al instante para todo el equipo.</p>
+                </div>
+                <button id="close-cat-modal" type="button" class="p-2 text-slate-400 hover:text-slate-900 cursor-pointer">✕</button>
+              </div>
+              ${state.catError ? `<div class="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">${esc(state.catError)}</div>` : ''}
+              <form id="add-cat-form" class="flex gap-2">
+                <input id="new-cat-input" type="text" maxlength="50" placeholder="Nueva categoría (ej. Taller, Pintura)..." class="flex-1 px-3 py-2 min-h-[42px] text-base sm:text-sm border border-slate-300 rounded-lg" />
+                <button type="submit" class="min-h-[42px] px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer whitespace-nowrap">+ Añadir</button>
+              </form>
+              <div class="flex-1 overflow-y-auto divide-y divide-slate-200 border border-slate-200 rounded-lg">
+                ${state.catDraftItems.map((cat, idx) => `
+                  <div class="p-2.5 sm:px-3 flex items-center justify-between gap-2">
+                    ${state.catEditingIndex === idx ? `
+                      <div class="flex-1 flex items-center gap-2">
+                        <input id="rename-cat-input" type="text" maxlength="50" value="${esc(cat)}" class="flex-1 px-2.5 py-1.5 min-h-[38px] text-base sm:text-sm border border-blue-700 rounded-md" />
+                        <button id="confirm-rename-cat" type="button" class="min-h-[38px] px-2.5 text-xs font-semibold text-white bg-emerald-700 rounded-md cursor-pointer">OK</button>
+                        <button id="cancel-rename-cat" type="button" class="min-h-[38px] px-2 text-xs text-slate-600 border border-slate-300 rounded-md cursor-pointer">✕</button>
+                      </div>
+                    ` : `
+                      <span class="text-sm font-medium text-slate-900 truncate pl-1">${esc(cat)}</span>
+                      <div class="flex items-center gap-1 shrink-0">
+                        <button type="button" data-cat-up="${idx}" ${idx === 0 ? 'disabled' : ''} class="px-2 py-1 text-xs text-slate-600 disabled:opacity-30 cursor-pointer">↑</button>
+                        <button type="button" data-cat-down="${idx}" ${idx === state.catDraftItems.length - 1 ? 'disabled' : ''} class="px-2 py-1 text-xs text-slate-600 disabled:opacity-30 cursor-pointer">↓</button>
+                        <button type="button" data-cat-edit="${idx}" class="px-2 py-1 text-xs font-medium text-blue-700 hover:underline cursor-pointer">Renombrar</button>
+                        <button type="button" data-cat-del="${idx}" ${state.catDraftItems.length <= 1 ? 'disabled' : ''} class="px-2 py-1 text-xs text-red-700 disabled:opacity-30 cursor-pointer">Quitar</button>
+                      </div>
+                    `}
+                  </div>
+                `).join('')}
+              </div>
+              <div class="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2 pt-3 border-t border-slate-200">
+                <button id="reset-cat-defaults" type="button" class="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer">Restablecer predeterminadas</button>
+                <div class="flex flex-col-reverse sm:flex-row gap-2">
+                  <button id="cancel-cat-modal" type="button" class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
+                  <button id="save-cat-modal" type="button" ${state.catSaving ? 'disabled' : ''} class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer">${state.catSaving ? 'Guardando...' : 'Guardar categorías'}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderLightbox() {
+        const order = state.orders.find((o) => o.id === state.lightboxOrderId);
+        if (!order || !order.photoDataUrl) return '';
+        return `
+          <div id="lightbox-backdrop" class="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-4">
+            <div id="lightbox-card" class="bg-white rounded-xl max-w-lg w-full overflow-hidden border border-slate-200">
+              <div class="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+                <div class="min-w-0 pr-2">
+                  <p class="text-sm font-bold text-slate-900 truncate">${esc(order.productName)}</p>
+                  <p class="text-xs text-slate-500">${esc(order.quantity)}</p>
+                </div>
+                <button id="close-lightbox" type="button" class="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer">✕</button>
+              </div>
+              <div class="bg-slate-100 flex items-center justify-center p-3 max-h-[75vh]">
+                <img src="${esc(order.photoDataUrl)}" alt="${esc(order.productName)}" class="max-h-[68vh] w-auto object-contain rounded-lg" />
+              </div>
             </div>
           </div>
         `;
@@ -874,6 +1112,8 @@
             ${state.activeTab === 'orders' ? renderOrdersTab() : renderUsersTab()}
           </main>
           ${state.editingOrderId ? renderEditModal() : ''}
+          ${state.managingCategories && admin ? renderCategoriesModal() : ''}
+          ${state.lightboxOrderId ? renderLightbox() : ''}
         `;
         bindEvents();
       }
@@ -882,10 +1122,24 @@
         document.getElementById('login-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           state.loginError = '';
-          const id = document.getElementById('login-id').value;
+          const id = document.getElementById('login-id').value.trim().toLowerCase();
           const pass = document.getElementById('login-pass').value;
           try {
-            await signInWithEmailAndPassword(auth, resolveLoginEmail(id), pass);
+            let loginEmail = resolveLoginEmail(id);
+            if (!id.includes('@') && /^[a-zA-Z0-9._-]{2,60}$/.test(id)) {
+              try {
+                const idxSnap = await getDoc(doc(db, 'username_index', id));
+                if (idxSnap.exists()) {
+                  const authEmail = idxSnap.data()?.authEmail;
+                  if (typeof authEmail === 'string' && authEmail.endsWith(`@${SYNTHETIC_DOMAIN}`)) {
+                    loginEmail = authEmail;
+                  }
+                }
+              } catch {
+                // Fallback to default synthetic domain
+              }
+            }
+            await signInWithEmailAndPassword(auth, loginEmail, pass);
           } catch (err) {
             state.loginError = err.code === 'auth/operation-not-allowed'
               ? 'Activa "Correo electrónico/contraseña" en Firebase Console > Authentication > Sign-in method.'
@@ -934,6 +1188,184 @@
           }
         });
 
+        const handleDraftPhoto = async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          state.orderError = '';
+          state.compressingPhoto = true;
+          render();
+          try {
+            const res = await compressOrderPhoto(file);
+            state.draftPhotoDataUrl = res.dataUrl;
+            state.draftPhotoInfo = `${formatFileSize(res.compressedBytes)} (desde ${formatFileSize(res.originalBytes)})`;
+          } catch (err) {
+            state.orderError = err.message;
+          } finally {
+            state.compressingPhoto = false;
+            render();
+          }
+        };
+        document.getElementById('order-photo-input')?.addEventListener('change', handleDraftPhoto);
+        document.getElementById('order-camera-input')?.addEventListener('change', handleDraftPhoto);
+
+        document.getElementById('order-cat')?.addEventListener('change', (e) => {
+          state.selectedCategory = e.target.value;
+        });
+
+        document.getElementById('clear-draft-photo')?.addEventListener('click', () => {
+          state.draftPhotoDataUrl = null;
+          state.draftPhotoInfo = '';
+          render();
+        });
+
+        document.querySelectorAll('[data-open-categories]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.managingCategories = true;
+            state.catDraftItems = [...state.categories];
+            state.catEditingIndex = null;
+            state.catPendingRenames = {};
+            state.catError = '';
+            state.catSaving = false;
+            render();
+          });
+        });
+
+        document.getElementById('close-cat-modal')?.addEventListener('click', () => {
+          state.managingCategories = false;
+          render();
+        });
+        document.getElementById('cancel-cat-modal')?.addEventListener('click', () => {
+          state.managingCategories = false;
+          render();
+        });
+        document.getElementById('reset-cat-defaults')?.addEventListener('click', () => {
+          state.catDraftItems = [...DEFAULT_CATEGORIES];
+          state.catEditingIndex = null;
+          state.catError = '';
+          render();
+        });
+        document.getElementById('add-cat-form')?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          state.catError = '';
+          const val = (document.getElementById('new-cat-input')?.value || '').trim().slice(0, 50);
+          if (!val) return;
+          if (state.catDraftItems.length >= 40) {
+            state.catError = 'Máximo 40 categorías.';
+            render();
+            return;
+          }
+          if (state.catDraftItems.some((c) => c.toLowerCase() === val.toLowerCase())) {
+            state.catError = 'Esa categoría ya existe.';
+            render();
+            return;
+          }
+          state.catDraftItems.push(val);
+          render();
+        });
+        document.querySelectorAll('[data-cat-up]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-cat-up'));
+            if (idx <= 0) return;
+            const [item] = state.catDraftItems.splice(idx, 1);
+            state.catDraftItems.splice(idx - 1, 0, item);
+            render();
+          });
+        });
+        document.querySelectorAll('[data-cat-down]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-cat-down'));
+            if (idx >= state.catDraftItems.length - 1) return;
+            const [item] = state.catDraftItems.splice(idx, 1);
+            state.catDraftItems.splice(idx + 1, 0, item);
+            render();
+          });
+        });
+        document.querySelectorAll('[data-cat-edit]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.catEditingIndex = Number(btn.getAttribute('data-cat-edit'));
+            state.catError = '';
+            render();
+          });
+        });
+        document.getElementById('cancel-rename-cat')?.addEventListener('click', () => {
+          state.catEditingIndex = null;
+          render();
+        });
+        document.getElementById('confirm-rename-cat')?.addEventListener('click', () => {
+          const idx = state.catEditingIndex;
+          if (idx === null) return;
+          const nextName = (document.getElementById('rename-cat-input')?.value || '').trim().slice(0, 50);
+          if (!nextName) {
+            state.catError = 'El nombre no puede estar vacío.';
+            render();
+            return;
+          }
+          if (state.catDraftItems.some((c, i) => i !== idx && c.toLowerCase() === nextName.toLowerCase())) {
+            state.catError = 'Ya existe otra categoría con ese nombre.';
+            render();
+            return;
+          }
+          const oldName = state.catDraftItems[idx];
+          if (oldName !== nextName) {
+            const origKey = Object.keys(state.catPendingRenames).find((k) => state.catPendingRenames[k] === oldName);
+            if (origKey) state.catPendingRenames[origKey] = nextName;
+            else state.catPendingRenames[oldName] = nextName;
+            state.catDraftItems[idx] = nextName;
+          }
+          state.catEditingIndex = null;
+          state.catError = '';
+          render();
+        });
+        document.querySelectorAll('[data-cat-del]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            if (state.catDraftItems.length <= 1) {
+              state.catError = 'Debe quedar al menos una categoría.';
+              render();
+              return;
+            }
+            const idx = Number(btn.getAttribute('data-cat-del'));
+            state.catDraftItems.splice(idx, 1);
+            state.catEditingIndex = null;
+            render();
+          });
+        });
+        document.getElementById('save-cat-modal')?.addEventListener('click', async () => {
+          if (state.catDraftItems.length === 0) return;
+          state.catSaving = true;
+          state.catError = '';
+          render();
+          try {
+            await setDoc(doc(db, 'settings', 'categories'), {
+              items: state.catDraftItems,
+              updatedByUid: state.profile.uid,
+              updatedAt: serverTimestamp()
+            });
+            const renames = Object.entries(state.catPendingRenames).filter(([a, b]) => a !== b);
+            if (renames.length > 0) {
+              const map = new Map(renames);
+              const affected = state.orders.filter((o) => map.has(o.category));
+              for (let i = 0; i < affected.length; i += 450) {
+                const batch = writeBatch(db);
+                for (const ord of affected.slice(i, i + 450)) {
+                  batch.update(doc(db, 'orders', ord.id), {
+                    category: map.get(ord.category),
+                    updatedAt: serverTimestamp()
+                  });
+                }
+                await batch.commit();
+              }
+            }
+            state.managingCategories = false;
+            state.catSaving = false;
+            render();
+          } catch (err) {
+            state.catSaving = false;
+            state.catError = err.message;
+            render();
+          }
+        });
+
         document.getElementById('add-order-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           state.orderError = '';
@@ -958,10 +1390,13 @@
               orderedAt: null,
               orderedByUid: null,
               orderedByName: null,
+              photoDataUrl: state.draftPhotoDataUrl || null,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
             state.productDraft = '';
+            state.draftPhotoDataUrl = null;
+            state.draftPhotoInfo = '';
             state.orderNotice = 'Artículo añadido con fecha y hora registradas.';
             render();
           } catch (err) {
@@ -1066,11 +1501,60 @@
           });
         });
 
-        document.querySelectorAll('[data-edit-order]').forEach((btn) => {
+        document.querySelectorAll('[data-view-photo]').forEach((btn) => {
           btn.addEventListener('click', () => {
-            state.editingOrderId = btn.getAttribute('data-edit-order');
+            state.lightboxOrderId = btn.getAttribute('data-view-photo');
             render();
           });
+        });
+        document.getElementById('close-lightbox')?.addEventListener('click', () => {
+          state.lightboxOrderId = null;
+          render();
+        });
+        document.getElementById('lightbox-backdrop')?.addEventListener('click', () => {
+          state.lightboxOrderId = null;
+          render();
+        });
+        document.getElementById('lightbox-card')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+        });
+
+        document.querySelectorAll('[data-edit-order]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = btn.getAttribute('data-edit-order');
+            const order = state.orders.find((o) => o.id === id);
+            state.editingOrderId = id;
+            state.editPhotoDataUrl = order?.photoDataUrl || null;
+            state.editPhotoInfo = '';
+            state.editCompressingPhoto = false;
+            render();
+          });
+        });
+
+        const handleEditPhoto = async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          state.editCompressingPhoto = true;
+          render();
+          try {
+            const res = await compressOrderPhoto(file);
+            state.editPhotoDataUrl = res.dataUrl;
+            state.editPhotoInfo = `${formatFileSize(res.compressedBytes)} (desde ${formatFileSize(res.originalBytes)})`;
+          } catch (err) {
+            state.orderError = err.message;
+          } finally {
+            state.editCompressingPhoto = false;
+            render();
+          }
+        };
+        document.getElementById('edit-photo-input')?.addEventListener('change', handleEditPhoto);
+        document.getElementById('edit-camera-input')?.addEventListener('change', handleEditPhoto);
+
+        document.getElementById('edit-clear-photo')?.addEventListener('click', () => {
+          state.editPhotoDataUrl = null;
+          state.editPhotoInfo = '';
+          render();
         });
 
         document.getElementById('close-edit-modal')?.addEventListener('click', () => {
@@ -1114,6 +1598,7 @@
               orderedAt: isOrdered ? Timestamp.fromDate(safeOrd) : null,
               orderedByUid: isOrdered ? (order.orderedByUid || state.profile.uid) : null,
               orderedByName: isOrdered ? (order.orderedByName || state.profile.displayName.slice(0, 80)) : null,
+              photoDataUrl: state.editPhotoDataUrl || null,
               updatedAt: serverTimestamp()
             });
             state.editingOrderId = null;
@@ -1140,6 +1625,7 @@
             const id = btn.getAttribute('data-delete-order-yes');
             try {
               await deleteDoc(doc(db, 'orders', id));
+              state.selectedIds.delete(id);
               state.confirmDeleteOrderId = null;
             } catch (err) {
               state.orderError = err.message;
@@ -1153,11 +1639,11 @@
           const rows = getFilteredOrders();
           const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
           const lines = [
-            ['Artículo', 'Cantidad', 'Categoría', 'Prioridad', 'Estado', 'Solicitado por', 'Fecha solicitud', 'Confirmado por', 'Fecha pedido', 'Notas'].map(q).join(';'),
+            ['Artículo', 'Cantidad', 'Categoría', 'Prioridad', 'Estado', 'Solicitado por', 'Fecha solicitud', 'Confirmado por', 'Fecha pedido', 'Con foto', 'Notas'].map(q).join(';'),
             ...rows.map((o) => [
               q(o.productName), q(o.quantity), q(o.category), q(o.priority), q(o.status),
               q(o.requestedByName), q(formatTs(o.requestedAt)), q(o.orderedByName || ''),
-              q(formatTs(o.orderedAt)), q(o.notes)
+              q(formatTs(o.orderedAt)), q(o.photoDataUrl ? 'Sí' : 'No'), q(o.notes)
             ].join(';'))
           ];
           const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -1195,22 +1681,57 @@
             render();
             return;
           }
-          const loginEmail = resolveLoginEmail(rawId);
-          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginEmail)) {
+          let finalLoginEmail = resolveLoginEmail(rawId);
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalLoginEmail)) {
             state.userError = 'Introduce un correo electrónico válido.';
             render();
             return;
           }
-          const username = state.accountMode === 'username' ? rawId : extractUsername(loginEmail);
+          const username = state.accountMode === 'username' ? rawId : extractUsername(finalLoginEmail);
+
+          const existsInList = state.users.some((u) =>
+            state.accountMode === 'username'
+              ? (u.username || '').toLowerCase() === username
+              : (u.loginEmail || '').toLowerCase() === finalLoginEmail
+          );
+          if (existsInList) {
+            state.userError = 'Ya existe una cuenta registrada en la lista con ese usuario o correo.';
+            render();
+            return;
+          }
+
           try {
-            const cred = await createUserWithEmailAndPassword(secondaryAuth, loginEmail, pass);
-            const newUid = cred.user.uid;
-            await signOut(secondaryAuth);
-            await setDoc(doc(db, 'users', newUid), {
-              uid: newUid,
+            let targetUid;
+            try {
+              const cred = await createUserWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
+              targetUid = cred.user.uid;
+              await signOut(secondaryAuth);
+            } catch (createErr) {
+              if (createErr.code !== 'auth/email-already-in-use') throw createErr;
+              try {
+                const rec = await signInWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
+                targetUid = rec.user.uid;
+                await signOut(secondaryAuth);
+              } catch {
+                if (state.accountMode === 'username') {
+                  const suffix = Math.random().toString(36).slice(2, 6);
+                  finalLoginEmail = `${username}.${suffix}@${SYNTHETIC_DOMAIN}`.slice(0, 150);
+                  const altCred = await createUserWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
+                  targetUid = altCred.user.uid;
+                  await signOut(secondaryAuth);
+                } else {
+                  state.userError = 'Ese correo real ya estuvo registrado antes en Firebase Auth. Usa su contraseña anterior, bórralo en Firebase Console > Authentication, o créalo con "Nombre de usuario".';
+                  render();
+                  return;
+                }
+              }
+            }
+
+            await setDoc(doc(db, 'users', targetUid), {
+              uid: targetUid,
               displayName,
               username,
-              loginEmail,
+              loginEmail: finalLoginEmail,
               role,
               isPrimary: false,
               active: true,
@@ -1218,6 +1739,12 @@
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
+            if (state.accountMode === 'username') {
+              await setDoc(doc(db, 'username_index', username), {
+                authEmail: finalLoginEmail,
+                updatedAt: serverTimestamp()
+              });
+            }
             state.userNotice = `Cuenta creada. Ya puede entrar con "${rawId}".`;
             render();
           } catch (err) {
@@ -1280,8 +1807,16 @@
         document.querySelectorAll('[data-delete-user-yes]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             const uid = btn.getAttribute('data-delete-user-yes');
+            const u = state.users.find((x) => x.uid === uid);
             try {
               await deleteDoc(doc(db, 'users', uid));
+              if (u && u.username && (u.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`)) {
+                try {
+                  await deleteDoc(doc(db, 'username_index', u.username.toLowerCase()));
+                } catch {
+                  // Ignore if index document does not exist
+                }
+              }
               state.confirmDeleteUserId = null;
             } catch (err) {
               state.userError = err.message;

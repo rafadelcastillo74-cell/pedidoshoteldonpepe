@@ -9,6 +9,8 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
     <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
     <style>
       body { font-family: 'DM Sans', system-ui, sans-serif; }
       h1, h2, h3, .font-display { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; }
@@ -105,6 +107,11 @@
         catPendingRenames: {},
         catError: '',
         catSaving: false,
+        exportingPdf: false,
+        pdfFromDate: '',
+        pdfToDate: '',
+        pdfIncludeReceived: false,
+        pdfError: '',
         lightboxOrderId: null,
         accountMode: 'username',
         loginError: '',
@@ -161,6 +168,217 @@
         const kb = bytes / 1024;
         if (kb < 1024) return `${Math.round(kb)} KB`;
         return `${(kb / 1024).toFixed(1)} MB`;
+      }
+
+      function toDateInputValue(date) {
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+      }
+
+      function formatShortDateEs(isoDate) {
+        const parts = String(isoDate || '').split('-');
+        return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : isoDate;
+      }
+
+      function parseLocalBoundary(isoDate, endOfDay) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+        if (!m) return null;
+        const d = endOfDay
+          ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999)
+          : new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+        return Number.isNaN(d.getTime()) ? null : d.getTime();
+      }
+
+      function timestampToMs(ts) {
+        if (!ts || typeof ts.toDate !== 'function') return null;
+        const d = ts.toDate();
+        return Number.isNaN(d.getTime()) ? null : d.getTime();
+      }
+
+      function filterOrdersForPdfRange(orders, fromDate, toDate) {
+        const startMs = parseLocalBoundary(fromDate, false);
+        const endMs = parseLocalBoundary(toDate, true);
+        if (startMs === null || endMs === null || startMs > endMs) {
+          return { pending: [], ordered: [], received: [] };
+        }
+        const pending = [];
+        const ordered = [];
+        const received = [];
+        for (const item of orders) {
+          if (item.status === 'pendiente') {
+            const refMs = timestampToMs(item.requestedAt) ?? timestampToMs(item.createdAt);
+            if (refMs !== null && refMs >= startMs && refMs <= endMs) pending.push(item);
+          } else if (item.status === 'pedido') {
+            const refMs = timestampToMs(item.orderedAt) ?? timestampToMs(item.requestedAt);
+            if (refMs !== null && refMs >= startMs && refMs <= endMs) ordered.push(item);
+          } else if (item.status === 'recibido') {
+            const refMs = timestampToMs(item.orderedAt) ?? timestampToMs(item.requestedAt);
+            if (refMs !== null && refMs >= startMs && refMs <= endMs) received.push(item);
+          }
+        }
+        return { pending, ordered, received };
+      }
+
+      function generateOrdersPdf(orders, fromDate, toDate, includeReceived) {
+        const JsPDFCtor = window.jspdf && window.jspdf.jsPDF;
+        if (!JsPDFCtor) {
+          throw new Error('No se pudo cargar el generador de PDF. Comprueba tu conexión e inténtalo de nuevo.');
+        }
+        const { pending, ordered, received } = filterOrdersForPdfRange(orders, fromDate, toDate);
+        const docPdf = new JsPDFCtor({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+        if (typeof docPdf.autoTable !== 'function') {
+          throw new Error('No se pudo cargar el módulo de tablas PDF.');
+        }
+
+        const pageWidth = docPdf.internal.pageSize.getWidth();
+        const pageHeight = docPdf.internal.pageSize.getHeight();
+        const marginX = 14;
+
+        docPdf.setFont('helvetica', 'bold');
+        docPdf.setFontSize(16);
+        docPdf.setTextColor(15, 23, 42);
+        docPdf.text('Central de Pedidos — Informe de pedidos', marginX, 18);
+
+        docPdf.setFont('helvetica', 'normal');
+        docPdf.setFontSize(10);
+        docPdf.setTextColor(71, 85, 105);
+        docPdf.text(`Periodo seleccionado: del ${formatShortDateEs(fromDate)} al ${formatShortDateEs(toDate)}`, marginX, 25);
+
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const generatedLabel = `${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+        const summaryParts = [`Generado: ${generatedLabel}`, `Pendientes: ${pending.length}`, `Ya pedidos: ${ordered.length}`];
+        if (includeReceived) summaryParts.push(`Recibidos: ${received.length}`);
+        docPdf.setFontSize(9);
+        docPdf.text(summaryParts.join('  ·  '), marginX, 30);
+
+        docPdf.setDrawColor(226, 232, 240);
+        docPdf.line(marginX, 34, pageWidth - marginX, 34);
+
+        let cursorY = 41;
+
+        docPdf.setFont('helvetica', 'bold');
+        docPdf.setFontSize(12);
+        docPdf.setTextColor(180, 83, 9);
+        docPdf.text(`1. Pendientes de pedir (${pending.length})`, marginX, cursorY);
+        cursorY += 3;
+
+        if (pending.length === 0) {
+          cursorY += 5;
+          docPdf.setFont('helvetica', 'italic');
+          docPdf.setFontSize(9.5);
+          docPdf.setTextColor(100, 116, 139);
+          docPdf.text('No hay pedidos pendientes en este rango de fechas.', marginX, cursorY);
+          cursorY += 10;
+        } else {
+          docPdf.autoTable({
+            startY: cursorY,
+            margin: { left: marginX, right: marginX },
+            head: [['Artículo', 'Cant.', 'Categoría', 'Prioridad', 'Solicitado por', 'Fecha solicitud', 'Notas']],
+            body: pending.map((o) => [
+              o.productName,
+              o.quantity,
+              o.category,
+              o.priority === 'urgente' ? 'Urgente' : 'Normal',
+              o.requestedByName,
+              formatTs(o.requestedAt),
+              o.notes || '—'
+            ]),
+            styles: { fontSize: 8.5, cellPadding: 2.5, textColor: [30, 41, 59], lineColor: [226, 232, 240], lineWidth: 0.1, overflow: 'linebreak' },
+            headStyles: { fillColor: [180, 83, 9], textColor: [255, 255, 255], fontStyle: 'bold' },
+            alternateRowStyles: { fillColor: [255, 251, 235] },
+            columnStyles: { 0: { cellWidth: 40 }, 1: { cellWidth: 16 }, 2: { cellWidth: 22 }, 3: { cellWidth: 17 }, 4: { cellWidth: 26 }, 5: { cellWidth: 29 }, 6: { cellWidth: 'auto' } }
+          });
+          cursorY = (docPdf.lastAutoTable?.finalY ?? cursorY + 12) + 10;
+        }
+
+        if (cursorY > pageHeight - 36) {
+          docPdf.addPage();
+          cursorY = 20;
+        }
+
+        docPdf.setFont('helvetica', 'bold');
+        docPdf.setFontSize(12);
+        docPdf.setTextColor(4, 120, 87);
+        docPdf.text(`2. Pedidos ya realizados (${ordered.length})`, marginX, cursorY);
+        cursorY += 3;
+
+        if (ordered.length === 0) {
+          cursorY += 5;
+          docPdf.setFont('helvetica', 'italic');
+          docPdf.setFontSize(9.5);
+          docPdf.setTextColor(100, 116, 139);
+          docPdf.text('No hay pedidos confirmados en este rango de fechas.', marginX, cursorY);
+          cursorY += 10;
+        } else {
+          docPdf.autoTable({
+            startY: cursorY,
+            margin: { left: marginX, right: marginX },
+            head: [['Artículo', 'Cant.', 'Categoría', 'Solicitado por', 'Confirmado por', 'Fecha pedido', 'Notas']],
+            body: ordered.map((o) => [
+              o.productName,
+              o.quantity,
+              o.category,
+              o.requestedByName,
+              o.orderedByName || '—',
+              formatTs(o.orderedAt ?? o.requestedAt),
+              o.notes || '—'
+            ]),
+            styles: { fontSize: 8.5, cellPadding: 2.5, textColor: [30, 41, 59], lineColor: [226, 232, 240], lineWidth: 0.1, overflow: 'linebreak' },
+            headStyles: { fillColor: [4, 120, 87], textColor: [255, 255, 255], fontStyle: 'bold' },
+            alternateRowStyles: { fillColor: [236, 253, 245] },
+            columnStyles: { 0: { cellWidth: 40 }, 1: { cellWidth: 16 }, 2: { cellWidth: 22 }, 3: { cellWidth: 25 }, 4: { cellWidth: 25 }, 5: { cellWidth: 29 }, 6: { cellWidth: 'auto' } }
+          });
+          cursorY = (docPdf.lastAutoTable?.finalY ?? cursorY + 12) + 10;
+        }
+
+        if (includeReceived) {
+          if (cursorY > pageHeight - 36) {
+            docPdf.addPage();
+            cursorY = 20;
+          }
+          docPdf.setFont('helvetica', 'bold');
+          docPdf.setFontSize(12);
+          docPdf.setTextColor(51, 65, 85);
+          docPdf.text(`3. Pedidos recibidos (${received.length})`, marginX, cursorY);
+          cursorY += 3;
+
+          if (received.length === 0) {
+            cursorY += 5;
+            docPdf.setFont('helvetica', 'italic');
+            docPdf.setFontSize(9.5);
+            docPdf.setTextColor(100, 116, 139);
+            docPdf.text('No hay pedidos recibidos en este rango de fechas.', marginX, cursorY);
+          } else {
+            docPdf.autoTable({
+              startY: cursorY,
+              margin: { left: marginX, right: marginX },
+              head: [['Artículo', 'Cant.', 'Categoría', 'Solicitado por', 'Fecha pedido', 'Notas']],
+              body: received.map((o) => [
+                o.productName,
+                o.quantity,
+                o.category,
+                o.requestedByName,
+                formatTs(o.orderedAt ?? o.requestedAt),
+                o.notes || '—'
+              ]),
+              styles: { fontSize: 8.5, cellPadding: 2.5, textColor: [30, 41, 59], lineColor: [226, 232, 240], lineWidth: 0.1, overflow: 'linebreak' },
+              headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
+              alternateRowStyles: { fillColor: [248, 250, 252] }
+            });
+          }
+        }
+
+        const totalPages = docPdf.getNumberOfPages();
+        for (let p = 1; p <= totalPages; p++) {
+          docPdf.setPage(p);
+          docPdf.setFont('helvetica', 'normal');
+          docPdf.setFontSize(8);
+          docPdf.setTextColor(148, 163, 184);
+          docPdf.text(`Página ${p} de ${totalPages}`, pageWidth - marginX, pageHeight - 8, { align: 'right' });
+        }
+
+        docPdf.save(`pedidos_${fromDate}_a_${toDate}.pdf`);
       }
 
       async function compressOrderPhoto(file) {
@@ -660,9 +878,9 @@
                         Confirmar ${state.selectedIds.size} pedidos
                       </button>
                     ` : ''}
-                    <button id="export-csv-btn" type="button" ${filtered.length === 0 ? 'disabled' : ''}
+                    <button id="export-pdf-btn" type="button" ${state.orders.length === 0 ? 'disabled' : ''}
                       class="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer whitespace-nowrap">
-                      Exportar CSV
+                      Exportar PDF
                     </button>
                   </div>
                 </div>
@@ -1054,6 +1272,58 @@
         `;
       }
 
+      function renderExportPdfModal() {
+        const invalidRange = Boolean(state.pdfFromDate && state.pdfToDate && state.pdfFromDate > state.pdfToDate);
+        const res = (!invalidRange && state.pdfFromDate && state.pdfToDate)
+          ? filterOrdersForPdfRange(state.orders, state.pdfFromDate, state.pdfToDate)
+          : { pending: [], ordered: [], received: [] };
+        const totalMatching = res.pending.length + res.ordered.length + (state.pdfIncludeReceived ? res.received.length : 0);
+
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4">
+              <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Exportar listado en PDF</h3>
+                  <p class="text-xs text-slate-500 mt-0.5">Incluye los pedidos pendientes de pedir y los ya realizados entre las fechas elegidas.</p>
+                </div>
+                <button id="close-pdf-modal" type="button" class="p-2 text-slate-400 hover:text-slate-900 cursor-pointer">✕</button>
+              </div>
+              <form id="export-pdf-form" class="space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label for="pdf-from-date" class="block text-xs font-medium text-slate-700 mb-1">Desde fecha</label>
+                    <input id="pdf-from-date" type="date" required value="${esc(state.pdfFromDate)}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  </div>
+                  <div>
+                    <label for="pdf-to-date" class="block text-xs font-medium text-slate-700 mb-1">Hasta fecha</label>
+                    <input id="pdf-to-date" type="date" required value="${esc(state.pdfToDate)}" class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  </div>
+                </div>
+                <label class="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+                  <input id="pdf-include-received" type="checkbox" ${state.pdfIncludeReceived ? 'checked' : ''} class="h-4 w-4 rounded border-slate-300" />
+                  <span>Incluir también los pedidos marcados como recibidos</span>
+                </label>
+                ${!invalidRange && state.pdfFromDate && state.pdfToDate ? `
+                  <div class="p-3 rounded-lg border border-slate-200 bg-slate-50 grid grid-cols-2 gap-2 text-xs">
+                    <div><span class="text-slate-500">Pendientes de pedir:</span> <span class="font-bold font-mono text-amber-700 tabular-nums">${res.pending.length}</span></div>
+                    <div><span class="text-slate-500">Ya pedidos:</span> <span class="font-bold font-mono text-emerald-700 tabular-nums">${res.ordered.length}</span></div>
+                    ${state.pdfIncludeReceived ? `<div class="col-span-2"><span class="text-slate-500">Recibidos:</span> <span class="font-bold font-mono text-slate-700 tabular-nums">${res.received.length}</span></div>` : ''}
+                  </div>
+                ` : ''}
+                ${invalidRange ? `<p class="text-xs text-red-700">La fecha "Desde" no puede ser posterior a la fecha "Hasta".</p>` : ''}
+                ${!invalidRange && state.pdfFromDate && state.pdfToDate && totalMatching === 0 ? `<p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">No hay pedidos pendientes ni realizados dentro de esas fechas.</p>` : ''}
+                ${state.pdfError ? `<p class="text-xs text-red-700">${esc(state.pdfError)}</p>` : ''}
+                <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
+                  <button id="cancel-pdf-modal" type="button" class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
+                  <button type="submit" ${invalidRange || totalMatching === 0 ? 'disabled' : ''} class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg cursor-pointer">Descargar PDF</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
       function render() {
         if (!state.authReady || (state.authUser && state.profileLoading)) {
           $app.innerHTML = `<div class="min-h-screen flex items-center justify-center p-6 text-sm text-slate-600">Cargando sesión...</div>`;
@@ -1113,6 +1383,7 @@
           </main>
           ${state.editingOrderId ? renderEditModal() : ''}
           ${state.managingCategories && admin ? renderCategoriesModal() : ''}
+          ${state.exportingPdf ? renderExportPdfModal() : ''}
           ${state.lightboxOrderId ? renderLightbox() : ''}
         `;
         bindEvents();
@@ -1635,24 +1906,60 @@
           });
         });
 
-        document.getElementById('export-csv-btn')?.addEventListener('click', () => {
-          const rows = getFilteredOrders();
-          const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-          const lines = [
-            ['Artículo', 'Cantidad', 'Categoría', 'Prioridad', 'Estado', 'Solicitado por', 'Fecha solicitud', 'Confirmado por', 'Fecha pedido', 'Con foto', 'Notas'].map(q).join(';'),
-            ...rows.map((o) => [
-              q(o.productName), q(o.quantity), q(o.category), q(o.priority), q(o.status),
-              q(o.requestedByName), q(formatTs(o.requestedAt)), q(o.orderedByName || ''),
-              q(formatTs(o.orderedAt)), q(o.photoDataUrl ? 'Sí' : 'No'), q(o.notes)
-            ].join(';'))
-          ];
-          const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `pedidos_${new Date().toISOString().slice(0, 10)}.csv`;
-          a.click();
-          URL.revokeObjectURL(url);
+        document.getElementById('export-pdf-btn')?.addEventListener('click', () => {
+          const today = new Date();
+          const from = new Date(today);
+          from.setDate(from.getDate() - 30);
+          state.pdfFromDate = toDateInputValue(from);
+          state.pdfToDate = toDateInputValue(today);
+          state.pdfIncludeReceived = false;
+          state.pdfError = '';
+          state.exportingPdf = true;
+          render();
+        });
+        document.getElementById('close-pdf-modal')?.addEventListener('click', () => {
+          state.exportingPdf = false;
+          render();
+        });
+        document.getElementById('cancel-pdf-modal')?.addEventListener('click', () => {
+          state.exportingPdf = false;
+          render();
+        });
+        document.getElementById('pdf-from-date')?.addEventListener('change', (e) => {
+          state.pdfFromDate = e.target.value;
+          state.pdfError = '';
+          render();
+        });
+        document.getElementById('pdf-to-date')?.addEventListener('change', (e) => {
+          state.pdfToDate = e.target.value;
+          state.pdfError = '';
+          render();
+        });
+        document.getElementById('pdf-include-received')?.addEventListener('change', (e) => {
+          state.pdfIncludeReceived = Boolean(e.target.checked);
+          render();
+        });
+        document.getElementById('export-pdf-form')?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          state.pdfError = '';
+          if (!state.pdfFromDate || !state.pdfToDate) {
+            state.pdfError = 'Selecciona ambas fechas.';
+            render();
+            return;
+          }
+          if (state.pdfFromDate > state.pdfToDate) {
+            state.pdfError = 'La fecha "Desde" no puede ser posterior a la fecha "Hasta".';
+            render();
+            return;
+          }
+          try {
+            generateOrdersPdf(state.orders, state.pdfFromDate, state.pdfToDate, state.pdfIncludeReceived);
+            state.exportingPdf = false;
+            render();
+          } catch (err) {
+            state.pdfError = err.message || 'No se pudo generar el PDF.';
+            render();
+          }
         });
 
         document.querySelectorAll('[data-account-mode]').forEach((btn) => {
@@ -1831,3 +2138,4 @@
     </script>
   </body>
 </html>
+

@@ -28,10 +28,16 @@
       import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
       import {
         getAuth,
+        initializeAuth,
+        inMemoryPersistence,
         GoogleAuthProvider,
+        EmailAuthProvider,
+        reauthenticateWithCredential,
+        sendPasswordResetEmail,
         signInWithPopup,
         signInWithEmailAndPassword,
         createUserWithEmailAndPassword,
+        updatePassword,
         onAuthStateChanged,
         signOut
       } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
@@ -72,7 +78,12 @@
       const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
       const auth = getAuth(app);
       const secondaryApp = initializeApp(firebaseConfig, 'SecondaryUserCreator');
-      const secondaryAuth = getAuth(secondaryApp);
+      let secondaryAuth;
+      try {
+        secondaryAuth = initializeAuth(secondaryApp, { persistence: inMemoryPersistence });
+      } catch {
+        secondaryAuth = getAuth(secondaryApp);
+      }
 
       const state = {
         authUser: null,
@@ -87,6 +98,17 @@
         selectedCategory: DEFAULT_CATEGORIES[0],
         users: [],
         usersLoading: true,
+        credentials: {},
+        revealedUids: {},
+        showNewUserPassword: false,
+        creatingUser: false,
+        editingPasswordUid: null,
+        pwModalShowSaved: false,
+        pwModalShowNew: false,
+        pwModalSaving: false,
+        pwModalSendingReset: false,
+        pwModalError: '',
+        pwModalNotice: '',
         statusFilter: 'todos',
         categoryFilter: 'todas',
         searchQuery: '',
@@ -123,7 +145,8 @@
         unsubProfile: null,
         unsubOrders: null,
         unsubCategories: null,
-        unsubUsers: null
+        unsubUsers: null,
+        unsubCredentials: null
       };
 
       const $app = document.getElementById('app');
@@ -451,6 +474,8 @@
         if (state.unsubOrders) { state.unsubOrders(); state.unsubOrders = null; }
         if (state.unsubCategories) { state.unsubCategories(); state.unsubCategories = null; }
         if (state.unsubUsers) { state.unsubUsers(); state.unsubUsers = null; }
+        if (state.unsubCredentials) { state.unsubCredentials(); state.unsubCredentials = null; }
+        state.credentials = {};
       }
 
       function startDataListeners() {
@@ -526,6 +551,20 @@
               state.userError = `Error leyendo cuentas: ${err.message}`;
               render();
             }
+          );
+
+          state.unsubCredentials = onSnapshot(
+            collection(db, 'user_credentials'),
+            (snap) => {
+              const next = {};
+              snap.docs.forEach((d) => {
+                const pw = d.data()?.password;
+                if (typeof pw === 'string') next[d.id] = pw;
+              });
+              state.credentials = next;
+              render();
+            },
+            () => {}
           );
         }
       }
@@ -1022,6 +1061,7 @@
       }
 
       function renderUsersTab() {
+        const actorUid = auth.currentUser?.uid || state.profile.uid;
         return `
           <div class="space-y-6">
             <section class="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
@@ -1053,8 +1093,13 @@
                   </div>
                   <div>
                     <label class="block text-xs font-medium text-slate-700 mb-1">Contraseña (mín. 6)</label>
-                    <input id="new-user-pass" type="password" required minlength="6" placeholder="••••••••"
-                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                    <div class="relative">
+                      <input id="new-user-pass" type="${state.showNewUserPassword ? 'text' : 'password'}" required minlength="6" maxlength="128" placeholder="••••••••"
+                        class="w-full pl-3 pr-14 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                      <button id="toggle-new-user-pass" type="button" class="absolute inset-y-0 right-0 px-3 text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer">
+                        ${state.showNewUserPassword ? 'Ocultar' : 'Ver'}
+                      </button>
+                    </div>
                   </div>
                   <div>
                     <label class="block text-xs font-medium text-slate-700 mb-1">Permisos</label>
@@ -1065,38 +1110,65 @@
                   </div>
                 </div>
                 <div class="flex justify-end">
-                  <button type="submit" class="w-full sm:w-auto min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer">
-                    Crear cuenta
+                  <button type="submit" ${state.creatingUser || state.usersLoading ? 'disabled' : ''} class="w-full sm:w-auto min-h-[44px] px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer">
+                    ${state.creatingUser ? 'Creando cuenta...' : 'Crear cuenta'}
                   </button>
                 </div>
               </form>
             </section>
 
             <section class="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div class="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-                <h2 class="text-base font-bold text-slate-900">Cuentas registradas</h2>
-                <span class="font-mono text-xs text-slate-500 tabular-nums">${state.users.length} cuentas</span>
+              <div class="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-start sm:items-center justify-between gap-3">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Cuentas registradas</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Solo los administradores pueden ver y editar contraseñas, conceder permisos o desactivar cuentas.</p>
+                </div>
+                <span class="font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">${state.users.length} cuentas</span>
               </div>
-              <div class="divide-y divide-slate-200">
+
+              <div class="md:hidden divide-y divide-slate-200">
                 ${state.users.map((u) => {
                   const access = (u.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`) ? u.username : u.loginEmail;
-                  const isSelf = u.uid === state.profile.uid;
+                  const isSelf = u.uid === actorUid;
+                  const savedPw = state.credentials[u.uid] || '';
+                  const isRevealed = Boolean(state.revealedUids[u.uid]);
                   return `
-                    <div class="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                      <div>
-                        <div class="font-medium text-sm text-slate-900">
-                          ${esc(u.displayName)}${u.isPrimary ? ' <span class="text-xs text-blue-700">· Cuenta principal</span>' : ''}
+                    <div class="p-4 space-y-3">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="font-semibold text-sm text-slate-900">
+                            ${esc(u.displayName)}${u.isPrimary ? ' <span class="text-xs font-normal text-blue-700">· Cuenta principal</span>' : ''}
+                          </div>
+                          <div class="text-xs text-slate-500 font-mono truncate mt-0.5">
+                            ${esc(access)} · ${u.role === 'admin' ? 'Administrador' : 'Usuario'}
+                          </div>
                         </div>
-                        <div class="text-xs text-slate-500 font-mono mt-0.5">
-                          ${esc(access)} · ${u.role === 'admin' ? 'Administrador' : 'Usuario'} · ${u.active ? 'Activo' : 'Desactivado'}
-                        </div>
+                        <span class="text-xs font-medium shrink-0 ${u.active ? 'text-emerald-700' : 'text-red-700'}">
+                          ${u.active ? 'Activo' : 'Desactivado'}
+                        </span>
                       </div>
-                      ${u.isPrimary ? `<span class="text-xs text-slate-400">Protegida</span>` : `
+
+                      ${!u.isPrimary ? `
+                        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                          <div class="min-w-0 flex items-center gap-1.5">
+                            <span class="text-slate-500">Contraseña:</span>
+                            ${savedPw
+                              ? `<span class="font-mono text-slate-900 truncate">${isRevealed ? esc(savedPw) : '••••••••'}</span>`
+                              : `<span class="text-slate-400 italic">No guardada</span>`}
+                          </div>
+                          <div class="flex items-center gap-2 shrink-0">
+                            ${savedPw ? `<button type="button" data-reveal-pw="${esc(u.uid)}" class="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer">${isRevealed ? 'Ocultar' : 'Ver'}</button>` : ''}
+                            <button type="button" data-edit-pw="${esc(u.uid)}" class="text-xs font-medium text-blue-700 hover:underline cursor-pointer">Editar</button>
+                          </div>
+                        </div>
+                      ` : ''}
+
+                      ${u.isPrimary ? `<div class="text-xs text-slate-400">Acceso protegido con Google</div>` : `
                         <div class="flex flex-wrap gap-2">
-                          <button type="button" data-toggle-role="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">
+                          <button type="button" data-toggle-role="${esc(u.uid)}" class="flex-1 min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer whitespace-nowrap">
                             ${u.role === 'admin' ? 'Pasar a Usuario' : 'Hacer Admin'}
                           </button>
-                          <button type="button" data-toggle-active="${esc(u.uid)}" class="min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">
+                          <button type="button" data-toggle-active="${esc(u.uid)}" class="flex-1 min-h-[38px] px-3 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer whitespace-nowrap">
                             ${u.active ? 'Desactivar' : 'Activar'}
                           </button>
                           ${!isSelf ? (state.confirmDeleteUserId === u.uid ? `
@@ -1108,6 +1180,69 @@
                     </div>
                   `;
                 }).join('')}
+              </div>
+
+              <div class="hidden md:block overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                  <thead>
+                    <tr class="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                      <th class="py-3 pl-6 pr-3">Nombre</th>
+                      <th class="py-3 px-3">Acceso (usuario / correo)</th>
+                      <th class="py-3 px-3">Contraseña</th>
+                      <th class="py-3 px-3">Rol</th>
+                      <th class="py-3 px-3">Estado</th>
+                      <th class="py-3 pl-3 pr-6 text-right">Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-200 text-sm">
+                    ${state.users.map((u) => {
+                      const access = (u.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`) ? u.username : u.loginEmail;
+                      const isSelf = u.uid === actorUid;
+                      const savedPw = state.credentials[u.uid] || '';
+                      const isRevealed = Boolean(state.revealedUids[u.uid]);
+                      return `
+                        <tr class="hover:bg-slate-50/80">
+                          <td class="py-3.5 pl-6 pr-3 font-medium text-slate-900">
+                            ${esc(u.displayName)}${u.isPrimary ? ' <span class="ml-1 text-xs font-normal text-blue-700">· Cuenta principal</span>' : ''}
+                          </td>
+                          <td class="py-3.5 px-3 text-xs text-slate-600 font-mono">${esc(access)}</td>
+                          <td class="py-3.5 px-3 text-xs whitespace-nowrap">
+                            ${u.isPrimary
+                              ? '<span class="text-slate-400">Google</span>'
+                              : savedPw
+                                ? `<div class="inline-flex items-center gap-2"><span class="font-mono text-slate-800">${isRevealed ? esc(savedPw) : '••••••••'}</span><button type="button" data-reveal-pw="${esc(u.uid)}" class="text-xs font-medium text-blue-700 hover:underline cursor-pointer">${isRevealed ? 'Ocultar' : 'Ver'}</button></div>`
+                                : '<span class="text-slate-400 italic">No guardada</span>'}
+                          </td>
+                          <td class="py-3.5 px-3 text-xs ${u.role === 'admin' ? 'font-semibold text-blue-700' : 'text-slate-600'}">
+                            ${u.role === 'admin' ? 'Administrador' : 'Usuario estándar'}
+                          </td>
+                          <td class="py-3.5 px-3 text-xs font-medium ${u.active ? 'text-emerald-700' : 'text-red-700'}">
+                            ${u.active ? 'Activo' : 'Desactivado'}
+                          </td>
+                          <td class="py-3.5 pl-3 pr-6 text-right whitespace-nowrap">
+                            ${u.isPrimary ? `<span class="text-xs text-slate-400">Protegida</span>` : `
+                              <div class="inline-flex items-center gap-1.5">
+                                <button type="button" data-edit-pw="${esc(u.uid)}" class="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer">
+                                  Contraseña
+                                </button>
+                                <button type="button" data-toggle-role="${esc(u.uid)}" class="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer">
+                                  ${u.role === 'admin' ? 'Pasar a Usuario' : 'Hacer Admin'}
+                                </button>
+                                <button type="button" data-toggle-active="${esc(u.uid)}" class="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer">
+                                  ${u.active ? 'Desactivar' : 'Activar'}
+                                </button>
+                                ${!isSelf ? (state.confirmDeleteUserId === u.uid ? `
+                                  <button type="button" data-delete-user-yes="${esc(u.uid)}" class="px-2 py-1 text-xs font-semibold text-white bg-red-700 rounded cursor-pointer">Quitar</button>
+                                  <button type="button" data-delete-user-no class="px-2 py-1 text-xs text-slate-600 cursor-pointer">No</button>
+                                ` : `<button type="button" data-delete-user="${esc(u.uid)}" class="px-2 py-1 text-xs text-red-700 hover:bg-red-50 rounded cursor-pointer">Eliminar</button>`) : ''}
+                              </div>
+                            `}
+                          </td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
               </div>
             </section>
           </div>
@@ -1324,6 +1459,82 @@
         `;
       }
 
+      function renderEditPasswordModal() {
+        const account = state.users.find((u) => u.uid === state.editingPasswordUid);
+        if (!account) return '';
+        const savedPw = state.credentials[account.uid] || '';
+        const isSynthetic = (account.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`);
+        const accessLabel = isSynthetic ? account.username : account.loginEmail;
+
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6 space-y-4">
+              <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Contraseña de ${esc(account.displayName)}</h3>
+                  <p class="text-xs text-slate-500 font-mono mt-0.5">${esc(accessLabel)}</p>
+                </div>
+                <button id="close-pw-modal" type="button" class="p-2 text-slate-400 hover:text-slate-900 cursor-pointer">✕</button>
+              </div>
+
+              ${savedPw ? `
+                <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span class="text-slate-500">Contraseña actual:</span>
+                    <span class="ml-1 font-mono font-semibold text-slate-900">${state.pwModalShowSaved ? esc(savedPw) : '••••••••'}</span>
+                  </div>
+                  <button id="pw-modal-toggle-saved" type="button" class="text-blue-700 font-medium hover:underline cursor-pointer">
+                    ${state.pwModalShowSaved ? 'Ocultar' : 'Ver'}
+                  </button>
+                </div>
+              ` : ''}
+
+              <form id="edit-pw-form" class="space-y-4">
+                <div>
+                  <label for="pw-modal-new" class="block text-xs font-medium text-slate-700 mb-1">Nueva contraseña (mín. 6 caracteres)</label>
+                  <div class="relative">
+                    <input id="pw-modal-new" type="${state.pwModalShowNew ? 'text' : 'password'}" required minlength="6" maxlength="128" placeholder="Escribe la nueva contraseña..."
+                      class="w-full pl-3 pr-14 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                    <button id="pw-modal-toggle-new" type="button" class="absolute inset-y-0 right-0 px-3 text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer">
+                      ${state.pwModalShowNew ? 'Ocultar' : 'Ver'}
+                    </button>
+                  </div>
+                </div>
+
+                ${!savedPw ? `
+                  <div>
+                    <label for="pw-modal-old" class="block text-xs font-medium text-slate-700 mb-1">Contraseña anterior (opcional)</label>
+                    <input id="pw-modal-old" type="password" placeholder="Déjalo vacío si no la recuerdas"
+                      class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-lg" />
+                    <p class="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                      ${isSynthetic
+                        ? 'Esta cuenta se creó antes del registro de contraseñas. Si dejas el campo vacío, se asignará igualmente la nueva contraseña conservando su usuario.'
+                        : 'Para cuentas con correo real creadas antes de hoy, indica la contraseña anterior o envía un enlace de recuperación al correo.'}
+                    </p>
+                  </div>
+                ` : ''}
+
+                ${!isSynthetic ? `
+                  <button id="pw-modal-send-reset" type="button" ${state.pwModalSendingReset ? 'disabled' : ''} class="w-full min-h-[40px] px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer">
+                    ${state.pwModalSendingReset ? 'Enviando correo...' : 'Enviar enlace de recuperación por correo'}
+                  </button>
+                ` : ''}
+
+                ${state.pwModalError ? `<p class="text-xs text-red-700 leading-relaxed">${esc(state.pwModalError)}</p>` : ''}
+                ${state.pwModalNotice ? `<p class="text-xs text-emerald-700 font-medium">${esc(state.pwModalNotice)}</p>` : ''}
+
+                <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
+                  <button id="cancel-pw-modal" type="button" class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
+                  <button type="submit" ${state.pwModalSaving ? 'disabled' : ''} class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer">
+                    ${state.pwModalSaving ? 'Guardando...' : 'Guardar contraseña'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
       function render() {
         if (!state.authReady || (state.authUser && state.profileLoading)) {
           $app.innerHTML = `<div class="min-h-screen flex items-center justify-center p-6 text-sm text-slate-600">Cargando sesión...</div>`;
@@ -1384,6 +1595,7 @@
           ${state.editingOrderId ? renderEditModal() : ''}
           ${state.managingCategories && admin ? renderCategoriesModal() : ''}
           ${state.exportingPdf ? renderExportPdfModal() : ''}
+          ${state.editingPasswordUid && admin ? renderEditPasswordModal() : ''}
           ${state.lightboxOrderId ? renderLightbox() : ''}
         `;
         bindEvents();
@@ -1970,10 +2182,24 @@
           });
         });
 
+        document.getElementById('toggle-new-user-pass')?.addEventListener('click', () => {
+          const inp = document.getElementById('new-user-pass');
+          const curVal = inp ? inp.value : '';
+          state.showNewUserPassword = !state.showNewUserPassword;
+          render();
+          const after = document.getElementById('new-user-pass');
+          if (after && curVal) after.value = curVal;
+        });
+
         document.getElementById('create-user-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           state.userError = '';
           state.userNotice = '';
+          if (state.usersLoading) {
+            state.userError = 'Espera un momento a que termine de cargar el directorio de cuentas.';
+            render();
+            return;
+          }
           const displayName = document.getElementById('new-user-name').value.trim().slice(0, 80);
           const rawId = document.getElementById('new-user-id').value.trim().toLowerCase();
           const pass = document.getElementById('new-user-pass').value;
@@ -1985,6 +2211,11 @@
           }
           if (state.accountMode === 'username' && !/^[a-zA-Z0-9._-]{2,60}$/.test(rawId)) {
             state.userError = 'El nombre de usuario debe tener entre 2 y 60 caracteres (solo letras, números, puntos, guiones o guion bajo).';
+            render();
+            return;
+          }
+          if (pass.length < 6 || pass.length > 128) {
+            state.userError = 'La contraseña debe tener entre 6 y 128 caracteres.';
             render();
             return;
           }
@@ -2007,6 +2238,19 @@
             return;
           }
 
+          const actorUid = auth.currentUser?.uid || state.profile.uid;
+          state.creatingUser = true;
+          render();
+
+          const createUsernameAlias = async () => {
+            const suffix = `${Date.now().toString(36).slice(-3)}${Math.random().toString(36).slice(2, 5)}`;
+            finalLoginEmail = `${username}.${suffix}@${SYNTHETIC_DOMAIN}`.slice(0, 150);
+            const altCred = await createUserWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
+            const uid = altCred.user.uid;
+            await signOut(secondaryAuth);
+            return uid;
+          };
+
           try {
             let targetUid;
             try {
@@ -2019,14 +2263,22 @@
                 const rec = await signInWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
                 targetUid = rec.user.uid;
                 await signOut(secondaryAuth);
+                const existingSnap = await getDoc(doc(db, 'users', targetUid));
+                if (existingSnap.exists()) {
+                  if (state.accountMode === 'username') {
+                    targetUid = await createUsernameAlias();
+                  } else {
+                    state.creatingUser = false;
+                    state.userError = 'Ese correo ya está asociado a una cuenta existente en el directorio.';
+                    render();
+                    return;
+                  }
+                }
               } catch {
                 if (state.accountMode === 'username') {
-                  const suffix = Math.random().toString(36).slice(2, 6);
-                  finalLoginEmail = `${username}.${suffix}@${SYNTHETIC_DOMAIN}`.slice(0, 150);
-                  const altCred = await createUserWithEmailAndPassword(secondaryAuth, finalLoginEmail, pass);
-                  targetUid = altCred.user.uid;
-                  await signOut(secondaryAuth);
+                  targetUid = await createUsernameAlias();
                 } else {
+                  state.creatingUser = false;
                   state.userError = 'Ese correo real ya estuvo registrado antes en Firebase Auth. Usa su contraseña anterior, bórralo en Firebase Console > Authentication, o créalo con "Nombre de usuario".';
                   render();
                   return;
@@ -2034,7 +2286,8 @@
               }
             }
 
-            await setDoc(doc(db, 'users', targetUid), {
+            const batch = writeBatch(db);
+            batch.set(doc(db, 'users', targetUid), {
               uid: targetUid,
               displayName,
               username,
@@ -2042,24 +2295,245 @@
               role,
               isPrimary: false,
               active: true,
-              createdByUid: state.profile.uid,
+              createdByUid: actorUid,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
+            batch.set(doc(db, 'user_credentials', targetUid), {
+              uid: targetUid,
+              password: pass,
+              updatedByUid: actorUid,
+              updatedAt: serverTimestamp()
+            });
             if (state.accountMode === 'username') {
-              await setDoc(doc(db, 'username_index', username), {
+              batch.set(doc(db, 'username_index', username), {
                 authEmail: finalLoginEmail,
                 updatedAt: serverTimestamp()
               });
             }
-            state.userNotice = `Cuenta creada. Ya puede entrar con "${rawId}".`;
+            await batch.commit();
+
+            state.creatingUser = false;
+            state.userNotice = `Cuenta creada. Ya puede entrar con "${rawId}" y su contraseña.`;
             render();
           } catch (err) {
+            state.creatingUser = false;
             state.userError = err.code === 'auth/operation-not-allowed'
               ? 'Activa "Correo electrónico/contraseña" en Firebase Console > Authentication > Sign-in method.'
               : err.code === 'auth/email-already-in-use'
-                ? 'Ese usuario o correo ya existe.'
-                : err.message;
+                ? 'Ese usuario o correo ya existe en Firebase Authentication.'
+                : err.code === 'permission-denied'
+                  ? 'Permisos insuficientes en Firestore para crear cuentas. Comprueba que tu cuenta tenga rol de Administrador activo y recarga la página.'
+                  : err.message;
+            render();
+          }
+        });
+
+        document.querySelectorAll('[data-reveal-pw]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const uid = btn.getAttribute('data-reveal-pw');
+            state.revealedUids[uid] = !state.revealedUids[uid];
+            render();
+          });
+        });
+
+        document.querySelectorAll('[data-edit-pw]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.editingPasswordUid = btn.getAttribute('data-edit-pw');
+            state.pwModalShowSaved = false;
+            state.pwModalShowNew = false;
+            state.pwModalSaving = false;
+            state.pwModalSendingReset = false;
+            state.pwModalError = '';
+            state.pwModalNotice = '';
+            render();
+          });
+        });
+
+        document.getElementById('close-pw-modal')?.addEventListener('click', () => {
+          state.editingPasswordUid = null;
+          render();
+        });
+        document.getElementById('cancel-pw-modal')?.addEventListener('click', () => {
+          state.editingPasswordUid = null;
+          render();
+        });
+        document.getElementById('pw-modal-toggle-saved')?.addEventListener('click', () => {
+          const newVal = document.getElementById('pw-modal-new')?.value || '';
+          const oldVal = document.getElementById('pw-modal-old')?.value || '';
+          state.pwModalShowSaved = !state.pwModalShowSaved;
+          render();
+          const nInp = document.getElementById('pw-modal-new');
+          const oInp = document.getElementById('pw-modal-old');
+          if (nInp && newVal) nInp.value = newVal;
+          if (oInp && oldVal) oInp.value = oldVal;
+        });
+        document.getElementById('pw-modal-toggle-new')?.addEventListener('click', () => {
+          const newVal = document.getElementById('pw-modal-new')?.value || '';
+          const oldVal = document.getElementById('pw-modal-old')?.value || '';
+          state.pwModalShowNew = !state.pwModalShowNew;
+          render();
+          const nInp = document.getElementById('pw-modal-new');
+          const oInp = document.getElementById('pw-modal-old');
+          if (nInp && newVal) nInp.value = newVal;
+          if (oInp && oldVal) oInp.value = oldVal;
+        });
+
+        document.getElementById('pw-modal-send-reset')?.addEventListener('click', async () => {
+          const account = state.users.find((u) => u.uid === state.editingPasswordUid);
+          if (!account) return;
+          state.pwModalSendingReset = true;
+          state.pwModalError = '';
+          state.pwModalNotice = '';
+          render();
+          try {
+            await sendPasswordResetEmail(auth, account.loginEmail);
+            state.pwModalNotice = `Correo de recuperación enviado a ${account.loginEmail}.`;
+          } catch (err) {
+            state.pwModalError = err.message || 'No se pudo enviar el correo de recuperación.';
+          } finally {
+            state.pwModalSendingReset = false;
+            render();
+          }
+        });
+
+        document.getElementById('edit-pw-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const account = state.users.find((u) => u.uid === state.editingPasswordUid);
+          if (!account) return;
+
+          const newPass = document.getElementById('pw-modal-new')?.value || '';
+          const oldPassInput = document.getElementById('pw-modal-old')?.value || '';
+          state.pwModalError = '';
+          state.pwModalNotice = '';
+
+          if (newPass.length < 6 || newPass.length > 128) {
+            state.pwModalError = 'La nueva contraseña debe tener entre 6 y 128 caracteres.';
+            render();
+            return;
+          }
+
+          const actorUid = auth.currentUser?.uid || state.profile.uid;
+          const savedOld = state.credentials[account.uid] || '';
+          const candidateOld = savedOld || oldPassInput;
+          const isSynthetic = (account.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`);
+
+          state.pwModalSaving = true;
+          render();
+
+          try {
+            if (account.uid === actorUid && auth.currentUser) {
+              try {
+                await updatePassword(auth.currentUser, newPass);
+              } catch (selfErr) {
+                if (selfErr.code === 'auth/requires-recent-login' && candidateOld && auth.currentUser.email) {
+                  const cred = EmailAuthProvider.credential(auth.currentUser.email, candidateOld);
+                  await reauthenticateWithCredential(auth.currentUser, cred);
+                  await updatePassword(auth.currentUser, newPass);
+                } else {
+                  throw selfErr;
+                }
+              }
+              await setDoc(doc(db, 'user_credentials', account.uid), {
+                uid: account.uid,
+                password: newPass,
+                updatedByUid: actorUid,
+                updatedAt: serverTimestamp()
+              });
+              state.pwModalSaving = false;
+              state.editingPasswordUid = null;
+              state.userNotice = `Contraseña actualizada para ${account.displayName}.`;
+              render();
+              return;
+            }
+
+            let updatedDirectly = false;
+            if (candidateOld) {
+              try {
+                const rec = await signInWithEmailAndPassword(secondaryAuth, account.loginEmail, candidateOld);
+                await updatePassword(rec.user, newPass);
+                await signOut(secondaryAuth);
+                updatedDirectly = true;
+              } catch (directErr) {
+                try { await signOut(secondaryAuth); } catch {}
+                const code = directErr.code || '';
+                if (!isSynthetic || (code !== 'auth/invalid-credential' && code !== 'auth/wrong-password' && code !== 'auth/user-not-found')) {
+                  if (!isSynthetic) throw directErr;
+                }
+              }
+            }
+
+            if (updatedDirectly) {
+              await setDoc(doc(db, 'user_credentials', account.uid), {
+                uid: account.uid,
+                password: newPass,
+                updatedByUid: actorUid,
+                updatedAt: serverTimestamp()
+              });
+              state.pwModalSaving = false;
+              state.editingPasswordUid = null;
+              state.userNotice = `Contraseña actualizada para ${account.displayName}.`;
+              render();
+              return;
+            }
+
+            if (isSynthetic) {
+              const suffix = `${Date.now().toString(36).slice(-3)}${Math.random().toString(36).slice(2, 5)}`;
+              const cleanUsername = (account.username || '').trim().toLowerCase();
+              const newAuthEmail = `${cleanUsername}.${suffix}@${SYNTHETIC_DOMAIN}`.slice(0, 150);
+              const newCred = await createUserWithEmailAndPassword(secondaryAuth, newAuthEmail, newPass);
+              const newUid = newCred.user.uid;
+              await signOut(secondaryAuth);
+
+              const batch = writeBatch(db);
+              batch.set(doc(db, 'users', newUid), {
+                uid: newUid,
+                displayName: account.displayName,
+                username: cleanUsername,
+                loginEmail: newAuthEmail,
+                role: account.role,
+                isPrimary: false,
+                active: account.active,
+                createdByUid: actorUid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              });
+              batch.set(doc(db, 'user_credentials', newUid), {
+                uid: newUid,
+                password: newPass,
+                updatedByUid: actorUid,
+                updatedAt: serverTimestamp()
+              });
+              batch.set(doc(db, 'username_index', cleanUsername), {
+                authEmail: newAuthEmail,
+                updatedAt: serverTimestamp()
+              });
+              batch.delete(doc(db, 'users', account.uid));
+              batch.delete(doc(db, 'user_credentials', account.uid));
+              await batch.commit();
+
+              state.pwModalSaving = false;
+              state.editingPasswordUid = null;
+              state.userNotice = `Contraseña actualizada para ${account.displayName} (acceso "${cleanUsername}").`;
+              render();
+              return;
+            }
+
+            state.pwModalSaving = false;
+            state.pwModalError = 'Para cambiar directamente la contraseña de un correo real creado anteriormente, introduce su contraseña actual o envía un enlace de recuperación.';
+            render();
+          } catch (err) {
+            state.pwModalSaving = false;
+            const code = err.code || '';
+            if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+              state.pwModalError = 'La contraseña actual indicada no coincide. Compruébala o envía un correo de restablecimiento.';
+            } else if (code === 'auth/requires-recent-login') {
+              state.pwModalError = 'Por seguridad, cierra sesión y vuelve a entrar para cambiar tu propia contraseña (o escribe tu contraseña actual abajo).';
+            } else if (code === 'auth/too-many-requests') {
+              state.pwModalError = 'Demasiados intentos seguidos en Firebase Auth. Espera unos minutos e inténtalo de nuevo.';
+            } else {
+              state.pwModalError = err.message || 'No se pudo actualizar la contraseña.';
+            }
             render();
           }
         });
@@ -2116,14 +2590,13 @@
             const uid = btn.getAttribute('data-delete-user-yes');
             const u = state.users.find((x) => x.uid === uid);
             try {
-              await deleteDoc(doc(db, 'users', uid));
+              const batch = writeBatch(db);
+              batch.delete(doc(db, 'users', uid));
+              batch.delete(doc(db, 'user_credentials', uid));
               if (u && u.username && (u.loginEmail || '').endsWith(`@${SYNTHETIC_DOMAIN}`)) {
-                try {
-                  await deleteDoc(doc(db, 'username_index', u.username.toLowerCase()));
-                } catch {
-                  // Ignore if index document does not exist
-                }
+                batch.delete(doc(db, 'username_index', u.username.toLowerCase()));
               }
+              await batch.commit();
               state.confirmDeleteUserId = null;
             } catch (err) {
               state.userError = err.message;
@@ -2138,4 +2611,3 @@
     </script>
   </body>
 </html>
-

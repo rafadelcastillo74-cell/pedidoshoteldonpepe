@@ -25,7 +25,7 @@
     </div>
 
     <script type="module">
-      import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+      import { getApps, initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
       import {
         getAuth,
         initializeAuth,
@@ -79,10 +79,11 @@
       const NTFY_SINGLE_TOPIC_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
       const NTFY_APP_URL_REGEX = /^(|https:\/\/[a-zA-Z0-9._\-/?=&#%~:]+)$/;
 
-      const app = initializeApp(firebaseConfig);
+      const APP_INSTANCE_NAME = 'CentralDePedidosApp';
+      const app = getApps().find((a) => a.name === APP_INSTANCE_NAME) ?? initializeApp(firebaseConfig, APP_INSTANCE_NAME);
       const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
       const auth = getAuth(app);
-      const secondaryApp = initializeApp(firebaseConfig, 'SecondaryUserCreator');
+      const secondaryApp = getApps().find((a) => a.name === 'SecondaryUserCreator') ?? initializeApp(firebaseConfig, 'SecondaryUserCreator');
       let secondaryAuth;
       try {
         secondaryAuth = initializeAuth(secondaryApp, { persistence: inMemoryPersistence });
@@ -95,6 +96,7 @@
         authReady: false,
         profile: null,
         profileLoading: true,
+        profileError: '',
         unauthorized: false,
         activeTab: 'orders',
         orders: [],
@@ -785,6 +787,7 @@
         state.authUser = user;
         state.authReady = true;
         state.loginError = '';
+        state.profileError = '';
         state.activeTab = 'orders';
 
         if (!user) {
@@ -809,6 +812,7 @@
         state.unsubProfile = onSnapshot(
           userRef,
           async (snap) => {
+            state.profileError = '';
             if (snap.exists()) {
               const data = snap.data();
               const account = {
@@ -841,10 +845,11 @@
             if (isPrimary && !bootstrapping) {
               bootstrapping = true;
               const email = (user.email || PRIMARY_ADMIN_EMAIL).toLowerCase();
+              const safeDisplayName = (user.displayName || '').trim().slice(0, 80) || 'Administrador Principal';
               try {
                 await setDoc(userRef, {
                   uid: user.uid,
-                  displayName: (user.displayName || 'Administrador Principal').trim().slice(0, 80),
+                  displayName: safeDisplayName,
                   username: extractUsername(email),
                   loginEmail: email,
                   role: 'admin',
@@ -856,7 +861,7 @@
                 });
               } catch (err) {
                 state.profileLoading = false;
-                state.loginError = err.message;
+                state.profileError = err?.message || 'No se pudo inicializar el perfil de administrador.';
                 render();
               }
               return;
@@ -871,7 +876,7 @@
           },
           (err) => {
             state.profileLoading = false;
-            state.loginError = err.message;
+            state.profileError = err?.message || 'No se pudo comprobar tu perfil en Firestore.';
             render();
           }
         );
@@ -1835,12 +1840,31 @@
           bindEvents();
           return;
         }
+        if (state.profileError) {
+          $app.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center p-6">
+              <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <h2 class="text-lg font-bold text-slate-900">No se pudo cargar tu sesión</h2>
+                <p class="text-sm text-slate-600">Cuenta actual: <span class="font-mono break-all">${esc(state.authUser.email || state.authUser.uid)}</span></p>
+                <p class="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3 leading-relaxed">${esc(state.profileError)}</p>
+                <div class="flex flex-wrap gap-2">
+                  <button id="retry-session-btn" type="button" class="min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg cursor-pointer">Reintentar</button>
+                  <button id="logout-btn" type="button" class="min-h-[44px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cerrar sesión</button>
+                </div>
+              </div>
+            </div>
+          `;
+          bindEvents();
+          return;
+        }
         if (state.unauthorized || !state.profile) {
+          const activeEmail = state.authUser.email || state.authUser.providerData?.find((p) => p?.email)?.email || state.authUser.uid;
           $app.innerHTML = `
             <div class="min-h-screen flex items-center justify-center p-6">
               <div class="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4">
                 <h2 class="text-lg font-bold text-slate-900">Acceso no autorizado</h2>
-                <p class="text-sm text-slate-600">La cuenta <span class="font-mono">${esc(state.authUser.email)}</span> no está activa o no fue dada de alta por un administrador.</p>
+                <p class="text-sm text-slate-600 leading-relaxed">Has iniciado sesión como <span class="font-mono text-slate-900 break-all">${esc(activeEmail)}</span>, pero esa cuenta no está dada de alta o está desactivada en Central de Pedidos.</p>
+                <p class="text-xs text-slate-500 leading-relaxed">Si entraste con otra cuenta o usuario, pulsa «Cerrar sesión» para acceder con tu cuenta principal (<span class="font-mono">${esc(PRIMARY_ADMIN_EMAIL)}</span> con Google) o con tu usuario asignado.</p>
                 <button id="logout-btn" type="button" class="min-h-[44px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg cursor-pointer">Cerrar sesión</button>
               </div>
             </div>
@@ -1931,11 +1955,14 @@
           } catch (err) {
             state.loginError = err.code === 'auth/unauthorized-domain'
               ? 'Añade este dominio en Firebase Console > Authentication > Settings > Dominios autorizados.'
-              : 'No se pudo iniciar sesión con Google.';
+              : err.code === 'auth/popup-blocked'
+                ? 'El navegador del móvil bloqueó la ventana de Google. Permite las ventanas emergentes o vuelve a pulsar el botón.'
+                : 'No se pudo iniciar sesión con Google.';
             render();
           }
         });
 
+        document.getElementById('retry-session-btn')?.addEventListener('click', () => window.location.reload());
         document.getElementById('logout-btn')?.addEventListener('click', () => signOut(auth));
 
         document.querySelectorAll('[data-tab]').forEach((btn) => {
@@ -3039,4 +3066,3 @@
     </script>
   </body>
 </html>
-

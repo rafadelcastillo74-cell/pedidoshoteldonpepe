@@ -77,6 +77,7 @@
       const NTFY_SERVER_REGEX = /^https:\/\/[a-zA-Z0-9._\-/:]+$/;
       const NTFY_TOPICS_REGEX = /^[a-zA-Z0-9._,\-\s]*$/;
       const NTFY_SINGLE_TOPIC_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
+      const NTFY_APP_URL_REGEX = /^(|https:\/\/[a-zA-Z0-9._\-/?=&#%~:]+)$/;
 
       const app = initializeApp(firebaseConfig);
       const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -100,11 +101,12 @@
         ordersLoading: true,
         categories: [...DEFAULT_CATEGORIES],
         selectedCategory: DEFAULT_CATEGORIES[0],
-        ntfySettings: { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '' },
+        ntfySettings: { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '', appUrl: '' },
         managingNtfy: false,
         ntfyDraftEnabled: false,
         ntfyDraftTopics: '',
         ntfyDraftServer: DEFAULT_NTFY_SERVER,
+        ntfyDraftAppUrl: '',
         ntfyCopied: false,
         ntfyTesting: false,
         ntfySaving: false,
@@ -486,6 +488,41 @@
         return trimmed || DEFAULT_NTFY_SERVER;
       }
 
+      function normalizeNtfyAppUrl(raw) {
+        return String(raw || '').trim();
+      }
+
+      function isPrivatePreviewHost(hostname) {
+        const host = String(hostname || '').toLowerCase();
+        return (
+          host === 'localhost' ||
+          host === '127.0.0.1' ||
+          host === '[::1]' ||
+          host.endsWith('.run.app') ||
+          host.endsWith('.local')
+        );
+      }
+
+      function resolveNtfyClickUrl(customAppUrl) {
+        const explicit = normalizeNtfyAppUrl(customAppUrl);
+        if (explicit) {
+          try {
+            const parsed = new URL(explicit);
+            if (parsed.protocol === 'https:' && !isPrivatePreviewHost(parsed.hostname)) {
+              return parsed.toString();
+            }
+            return undefined;
+          } catch {
+            return undefined;
+          }
+        }
+        const { protocol, hostname, origin, pathname } = window.location;
+        if (protocol === 'https:' && !isPrivatePreviewHost(hostname)) {
+          return `${origin}${pathname}`;
+        }
+        return undefined;
+      }
+
       function parseNtfyTopics(raw) {
         const parts = String(raw || '')
           .split(/[,\s]+/)
@@ -494,7 +531,7 @@
         return Array.from(new Set(parts)).filter((t) => NTFY_SINGLE_TOPIC_REGEX.test(t));
       }
 
-      function validateNtfyInput(serverUrl, topicsRaw, enabled) {
+      function validateNtfyInput(serverUrl, topicsRaw, enabled, appUrlRaw = '') {
         const cleanServer = normalizeNtfyServerUrl(serverUrl);
         if (cleanServer.length < 8 || cleanServer.length > 150 || !NTFY_SERVER_REGEX.test(cleanServer)) {
           return 'La URL del servidor ntfy debe empezar por https:// (por ejemplo, https://ntfy.sh).';
@@ -510,6 +547,23 @@
         const tokens = cleanTopics.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
         if (tokens.some((tok) => !NTFY_SINGLE_TOPIC_REGEX.test(tok))) {
           return 'Cada canal debe tener entre 3 y 64 caracteres (sin espacios ni símbolos raros).';
+        }
+        const cleanAppUrl = normalizeNtfyAppUrl(appUrlRaw);
+        if (cleanAppUrl) {
+          if (cleanAppUrl.length > 250 || !NTFY_APP_URL_REGEX.test(cleanAppUrl)) {
+            return 'El enlace público al abrir la notificación debe empezar por https:// y no contener espacios.';
+          }
+          try {
+            const parsedUrl = new URL(cleanAppUrl);
+            if (parsedUrl.protocol !== 'https:') {
+              return 'El enlace público al abrir la notificación debe empezar por https://.';
+            }
+            if (isPrivatePreviewHost(parsedUrl.hostname)) {
+              return 'No uses el enlace privado de vista previa (.run.app), porque en el móvil da error 403. Déjalo vacío o pega tu URL pública (por ejemplo de GitHub Pages).';
+            }
+          } catch {
+            return 'El enlace público al abrir la notificación no tiene un formato de URL válido.';
+          }
         }
         return null;
       }
@@ -557,7 +611,7 @@
           lines.push(`Notas: ${order.notes.trim()}`);
         }
         const message = lines.join('\n').slice(0, 600);
-        const clickUrl = window.location.href.startsWith('https://') ? window.location.href : undefined;
+        const clickUrl = resolveNtfyClickUrl(settings.appUrl);
         const results = await Promise.allSettled(
           topics.map((topic) =>
             publishNtfyTopic({
@@ -580,11 +634,11 @@
         return { sent, failed };
       }
 
-      async function sendTestNtfy(serverUrl, topicsRaw) {
-        const err = validateNtfyInput(serverUrl, topicsRaw, true);
+      async function sendTestNtfy(serverUrl, topicsRaw, appUrlRaw = '') {
+        const err = validateNtfyInput(serverUrl, topicsRaw, true, appUrlRaw);
         if (err) throw new Error(err);
         const topics = parseNtfyTopics(topicsRaw);
-        const clickUrl = window.location.href.startsWith('https://') ? window.location.href : undefined;
+        const clickUrl = resolveNtfyClickUrl(appUrlRaw);
         await Promise.all(
           topics.map((topic) =>
             publishNtfyTopic({
@@ -680,10 +734,11 @@
               state.ntfySettings = {
                 enabled: Boolean(d?.enabled),
                 serverUrl: typeof d?.serverUrl === 'string' && d.serverUrl.startsWith('https://') ? d.serverUrl : DEFAULT_NTFY_SERVER,
-                topics: typeof d?.topics === 'string' ? d.topics : ''
+                topics: typeof d?.topics === 'string' ? d.topics : '',
+                appUrl: typeof d?.appUrl === 'string' ? d.appUrl : ''
               };
             } else {
-              state.ntfySettings = { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '' };
+              state.ntfySettings = { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '', appUrl: '' };
             }
             render();
           },
@@ -1732,6 +1787,15 @@
                     class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
                 </div>
 
+                <div>
+                  <label for="ntfy-app-url" class="block text-xs font-medium text-slate-700 mb-1">Enlace al tocar la notificación (opcional)</label>
+                  <input id="ntfy-app-url" type="url" maxlength="250" value="${esc(state.ntfyDraftAppUrl)}" placeholder="https://tu-usuario.github.io/tu-repositorio/"
+                    class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  <p class="mt-1 text-[11px] text-slate-500 leading-relaxed">
+                    Pega aquí tu enlace público de GitHub Pages si quieres abrir la app al tocar el aviso. Si lo dejas vacío desde la vista previa, se abrirá dentro de ntfy sin error 403.
+                  </p>
+                </div>
+
                 <div class="p-3.5 rounded-lg border border-blue-100 bg-blue-50/70 space-y-1.5 text-xs text-slate-700">
                   <div class="font-semibold text-slate-900">Cómo recibirlo en cualquier móvil que quieras:</div>
                   <ol class="list-decimal pl-4 space-y-1 text-slate-600 leading-relaxed">
@@ -2082,6 +2146,7 @@
             state.ntfyDraftEnabled = state.ntfySettings.enabled;
             state.ntfyDraftTopics = state.ntfySettings.topics || '';
             state.ntfyDraftServer = state.ntfySettings.serverUrl || DEFAULT_NTFY_SERVER;
+            state.ntfyDraftAppUrl = state.ntfySettings.appUrl || '';
             state.ntfyCopied = false;
             state.ntfyTesting = false;
             state.ntfySaving = false;
@@ -2111,6 +2176,10 @@
         document.getElementById('ntfy-server')?.addEventListener('input', (e) => {
           state.ntfyDraftServer = e.target.value;
         });
+        document.getElementById('ntfy-app-url')?.addEventListener('input', (e) => {
+          state.ntfyDraftAppUrl = e.target.value;
+          state.ntfyError = '';
+        });
         document.getElementById('ntfy-gen-topic')?.addEventListener('click', () => {
           state.ntfyDraftTopics = generatePrivateNtfyTopic();
           state.ntfyError = '';
@@ -2133,7 +2202,7 @@
           state.ntfyTesting = true;
           render();
           try {
-            const count = await sendTestNtfy(state.ntfyDraftServer, state.ntfyDraftTopics);
+            const count = await sendTestNtfy(state.ntfyDraftServer, state.ntfyDraftTopics, state.ntfyDraftAppUrl);
             state.ntfyNotice = count > 1
               ? `Notificación de prueba enviada a ${count} canales en ntfy.`
               : 'Notificación de prueba enviada. Comprueba el móvil donde tengas ntfy.';
@@ -2148,7 +2217,7 @@
           e.preventDefault();
           state.ntfyError = '';
           state.ntfyNotice = '';
-          const valErr = validateNtfyInput(state.ntfyDraftServer, state.ntfyDraftTopics, state.ntfyDraftEnabled);
+          const valErr = validateNtfyInput(state.ntfyDraftServer, state.ntfyDraftTopics, state.ntfyDraftEnabled, state.ntfyDraftAppUrl);
           if (valErr) {
             state.ntfyError = valErr;
             render();
@@ -2162,6 +2231,7 @@
               enabled: state.ntfyDraftEnabled,
               serverUrl: normalizeNtfyServerUrl(state.ntfyDraftServer),
               topics: state.ntfyDraftTopics.trim().slice(0, 250),
+              appUrl: normalizeNtfyAppUrl(state.ntfyDraftAppUrl).slice(0, 250),
               updatedByUid: actorUid,
               updatedAt: serverTimestamp()
             });
@@ -2969,3 +3039,4 @@
     </script>
   </body>
 </html>
+

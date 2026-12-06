@@ -73,6 +73,10 @@
       const PRIMARY_ADMIN_EMAIL = 'rafamalmo74@gmail.com';
       const SYNTHETIC_DOMAIN = 'pedidos.local';
       const DEFAULT_CATEGORIES = ['General', 'Oficina', 'Almacén', 'Informática', 'Limpieza', 'Ferretería', 'Otros'];
+      const DEFAULT_NTFY_SERVER = 'https://ntfy.sh';
+      const NTFY_SERVER_REGEX = /^https:\/\/[a-zA-Z0-9._\-/:]+$/;
+      const NTFY_TOPICS_REGEX = /^[a-zA-Z0-9._,\-\s]*$/;
+      const NTFY_SINGLE_TOPIC_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
 
       const app = initializeApp(firebaseConfig);
       const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -96,6 +100,16 @@
         ordersLoading: true,
         categories: [...DEFAULT_CATEGORIES],
         selectedCategory: DEFAULT_CATEGORIES[0],
+        ntfySettings: { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '' },
+        managingNtfy: false,
+        ntfyDraftEnabled: false,
+        ntfyDraftTopics: '',
+        ntfyDraftServer: DEFAULT_NTFY_SERVER,
+        ntfyCopied: false,
+        ntfyTesting: false,
+        ntfySaving: false,
+        ntfyError: '',
+        ntfyNotice: '',
         users: [],
         usersLoading: true,
         credentials: {},
@@ -145,6 +159,7 @@
         unsubProfile: null,
         unsubOrders: null,
         unsubCategories: null,
+        unsubNtfy: null,
         unsubUsers: null,
         unsubCredentials: null
       };
@@ -466,6 +481,126 @@
         }
       }
 
+      function normalizeNtfyServerUrl(raw) {
+        const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+        return trimmed || DEFAULT_NTFY_SERVER;
+      }
+
+      function parseNtfyTopics(raw) {
+        const parts = String(raw || '')
+          .split(/[,\s]+/)
+          .map((item) => item.trim())
+          .filter(Boolean);
+        return Array.from(new Set(parts)).filter((t) => NTFY_SINGLE_TOPIC_REGEX.test(t));
+      }
+
+      function validateNtfyInput(serverUrl, topicsRaw, enabled) {
+        const cleanServer = normalizeNtfyServerUrl(serverUrl);
+        if (cleanServer.length < 8 || cleanServer.length > 150 || !NTFY_SERVER_REGEX.test(cleanServer)) {
+          return 'La URL del servidor ntfy debe empezar por https:// (por ejemplo, https://ntfy.sh).';
+        }
+        const cleanTopics = String(topicsRaw || '').trim();
+        if (cleanTopics.length > 250 || !NTFY_TOPICS_REGEX.test(cleanTopics)) {
+          return 'El canal solo puede contener letras, números, puntos, guiones, guion bajo y comas.';
+        }
+        const parsed = parseNtfyTopics(cleanTopics);
+        if (enabled && parsed.length === 0) {
+          return 'Escribe al menos un canal válido de ntfy (mínimo 3 caracteres) para activar las notificaciones.';
+        }
+        const tokens = cleanTopics.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
+        if (tokens.some((tok) => !NTFY_SINGLE_TOPIC_REGEX.test(tok))) {
+          return 'Cada canal debe tener entre 3 y 64 caracteres (sin espacios ni símbolos raros).';
+        }
+        return null;
+      }
+
+      function generatePrivateNtfyTopic() {
+        const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+        let suffix = '';
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+          const bytes = new Uint8Array(8);
+          crypto.getRandomValues(bytes);
+          for (const b of bytes) suffix += alphabet[b % alphabet.length];
+        } else {
+          suffix = Math.random().toString(36).slice(2, 10);
+        }
+        return `central-pedidos-${suffix}`;
+      }
+
+      async function publishNtfyTopic({ serverUrl, topic, title, message, priority = 5, tags = ['rotating_light', 'package'], clickUrl }) {
+        const baseUrl = normalizeNtfyServerUrl(serverUrl);
+        if (!NTFY_SERVER_REGEX.test(baseUrl)) {
+          throw new Error('URL de servidor ntfy no válida.');
+        }
+        const payload = { topic, title, message, priority, tags };
+        if (clickUrl && clickUrl.startsWith('https://')) payload.click = clickUrl;
+        const response = await fetch(`${baseUrl}/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+          throw new Error(`El servidor ntfy respondió con código ${response.status}.`);
+        }
+      }
+
+      async function sendUrgentOrderNtfy(settings, order) {
+        if (!settings || !settings.enabled) return { sent: 0, failed: 0 };
+        const topics = parseNtfyTopics(settings.topics);
+        if (topics.length === 0) return { sent: 0, failed: 0 };
+        const title = `Pedido URGENTE: ${order.productName}`.slice(0, 120);
+        const lines = [
+          `Cantidad: ${order.quantity} · Categoría: ${order.category}`,
+          `Solicitado por: ${order.requestedByName}`
+        ];
+        if (order.notes && order.notes.trim()) {
+          lines.push(`Notas: ${order.notes.trim()}`);
+        }
+        const message = lines.join('\n').slice(0, 600);
+        const clickUrl = window.location.href.startsWith('https://') ? window.location.href : undefined;
+        const results = await Promise.allSettled(
+          topics.map((topic) =>
+            publishNtfyTopic({
+              serverUrl: settings.serverUrl,
+              topic,
+              title,
+              message,
+              priority: 5,
+              tags: ['rotating_light', 'package'],
+              clickUrl
+            })
+          )
+        );
+        let sent = 0;
+        let failed = 0;
+        for (const r of results) {
+          if (r.status === 'fulfilled') sent += 1;
+          else failed += 1;
+        }
+        return { sent, failed };
+      }
+
+      async function sendTestNtfy(serverUrl, topicsRaw) {
+        const err = validateNtfyInput(serverUrl, topicsRaw, true);
+        if (err) throw new Error(err);
+        const topics = parseNtfyTopics(topicsRaw);
+        const clickUrl = window.location.href.startsWith('https://') ? window.location.href : undefined;
+        await Promise.all(
+          topics.map((topic) =>
+            publishNtfyTopic({
+              serverUrl,
+              topic,
+              title: 'Prueba de alerta urgente · Central de Pedidos',
+              message: 'Si ves este aviso en tu móvil, ntfy está configurado correctamente para los pedidos urgentes.',
+              priority: 5,
+              tags: ['white_check_mark', 'bell'],
+              clickUrl
+            })
+          )
+        );
+        return topics.length;
+      }
+
       function isAdmin() {
         return Boolean(state.profile && (state.profile.role === 'admin' || state.profile.isPrimary));
       }
@@ -473,6 +608,7 @@
       function cleanupDataListeners() {
         if (state.unsubOrders) { state.unsubOrders(); state.unsubOrders = null; }
         if (state.unsubCategories) { state.unsubCategories(); state.unsubCategories = null; }
+        if (state.unsubNtfy) { state.unsubNtfy(); state.unsubNtfy = null; }
         if (state.unsubUsers) { state.unsubUsers(); state.unsubUsers = null; }
         if (state.unsubCredentials) { state.unsubCredentials(); state.unsubCredentials = null; }
         state.credentials = {};
@@ -530,6 +666,24 @@
             state.categories = [...DEFAULT_CATEGORIES];
             if (!state.categories.includes(state.selectedCategory)) {
               state.selectedCategory = state.categories[0];
+            }
+            render();
+          },
+          () => {}
+        );
+
+        state.unsubNtfy = onSnapshot(
+          doc(db, 'settings', 'ntfy'),
+          (snap) => {
+            if (snap.exists()) {
+              const d = snap.data();
+              state.ntfySettings = {
+                enabled: Boolean(d?.enabled),
+                serverUrl: typeof d?.serverUrl === 'string' && d.serverUrl.startsWith('https://') ? d.serverUrl : DEFAULT_NTFY_SERVER,
+                topics: typeof d?.topics === 'string' ? d.topics : ''
+              };
+            } else {
+              state.ntfySettings = { enabled: false, serverUrl: DEFAULT_NTFY_SERVER, topics: '' };
             }
             render();
           },
@@ -905,6 +1059,7 @@
                       ${Array.from(new Set([...state.categories, ...state.orders.map((o) => o.category).filter(Boolean)])).map((c) => `<option value="${esc(c)}" ${state.categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
                     </select>
                     ${admin ? `<button type="button" data-open-categories class="min-h-[42px] sm:min-h-0 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap">Categorías</button>` : ''}
+                    ${admin ? `<button type="button" data-open-ntfy class="min-h-[42px] sm:min-h-0 px-3 py-1.5 text-xs font-medium border rounded-lg cursor-pointer whitespace-nowrap ${state.ntfySettings.enabled ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100/70' : 'text-slate-700 bg-white border-slate-300 hover:bg-slate-50'}">${state.ntfySettings.enabled ? 'ntfy activo' : 'Alertas ntfy'}</button>` : ''}
                   </div>
                 </div>
 
@@ -1535,6 +1690,77 @@
         `;
       }
 
+      function renderNtfyModal() {
+        return `
+          <div class="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+            <div class="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+              <div class="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Notificaciones al móvil (ntfy)</h3>
+                  <p class="text-xs text-slate-500 mt-0.5">Aviso instantáneo cuando alguien registra un pedido urgente.</p>
+                </div>
+                <button id="close-ntfy-modal" type="button" class="p-2 text-slate-400 hover:text-slate-900 cursor-pointer">✕</button>
+              </div>
+
+              <form id="ntfy-form" class="space-y-4">
+                <label class="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                  <div>
+                    <p class="text-sm font-semibold text-slate-900">Activar alertas de pedidos urgentes</p>
+                    <p class="text-xs text-slate-500">Envía un aviso push con prioridad máxima en cuanto se añada un artículo urgente.</p>
+                  </div>
+                  <input id="ntfy-enabled" type="checkbox" ${state.ntfyDraftEnabled ? 'checked' : ''} class="h-5 w-5 rounded border-slate-300 text-blue-700 shrink-0 cursor-pointer" />
+                </label>
+
+                <div>
+                  <div class="flex items-center justify-between gap-2 mb-1">
+                    <label for="ntfy-topics" class="block text-xs font-medium text-slate-700">Canal / Tema de ntfy</label>
+                    <div class="flex items-center gap-3">
+                      <button id="ntfy-gen-topic" type="button" class="text-xs font-medium text-blue-700 hover:underline cursor-pointer">Generar privado</button>
+                      ${state.ntfyDraftTopics.trim() ? `<button id="ntfy-copy-topic" type="button" class="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer">${state.ntfyCopied ? 'Copiado' : 'Copiar'}</button>` : ''}
+                    </div>
+                  </div>
+                  <input id="ntfy-topics" type="text" maxlength="250" value="${esc(state.ntfyDraftTopics)}" placeholder="ej. central-pedidos-8k3m9q2"
+                    class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                  <p class="mt-1 text-[11px] text-slate-500 leading-relaxed">
+                    Usa un nombre único y difícil de adivinar (puedes poner varios canales separados por comas si quieres distintos avisos).
+                  </p>
+                </div>
+
+                <div>
+                  <label for="ntfy-server" class="block text-xs font-medium text-slate-700 mb-1">Servidor ntfy (HTTPS)</label>
+                  <input id="ntfy-server" type="url" required maxlength="150" value="${esc(state.ntfyDraftServer)}" placeholder="${DEFAULT_NTFY_SERVER}"
+                    class="w-full px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm font-mono border border-slate-300 rounded-lg" />
+                </div>
+
+                <div class="p-3.5 rounded-lg border border-blue-100 bg-blue-50/70 space-y-1.5 text-xs text-slate-700">
+                  <div class="font-semibold text-slate-900">Cómo recibirlo en cualquier móvil que quieras:</div>
+                  <ol class="list-decimal pl-4 space-y-1 text-slate-600 leading-relaxed">
+                    <li>Instala la app gratuita <strong>ntfy</strong> (Android o iPhone) en el teléfono donde quieras recibir los avisos.</li>
+                    <li>Abre <strong>ntfy</strong>, pulsa <strong>+</strong> y suscríbete exactamente al canal escrito arriba.</li>
+                    <li>¿Cambias de móvil o quieres añadir otro? Solo suscríbete al mismo canal desde el otro teléfono.</li>
+                  </ol>
+                </div>
+
+                <button id="ntfy-test-btn" type="button" ${state.ntfyTesting || !state.ntfyDraftTopics.trim() ? 'disabled' : ''}
+                  class="w-full min-h-[42px] px-4 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer">
+                  ${state.ntfyTesting ? 'Enviando prueba...' : 'Enviar notificación de prueba al móvil'}
+                </button>
+
+                ${state.ntfyError ? `<p class="text-xs text-red-700 leading-relaxed">${esc(state.ntfyError)}</p>` : ''}
+                ${state.ntfyNotice ? `<p class="text-xs text-emerald-700 font-medium leading-relaxed">${esc(state.ntfyNotice)}</p>` : ''}
+
+                <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
+                  <button id="cancel-ntfy-modal" type="button" class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg cursor-pointer">Cancelar</button>
+                  <button type="submit" ${state.ntfySaving ? 'disabled' : ''} class="w-full sm:w-auto min-h-[42px] px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer">
+                    ${state.ntfySaving ? 'Guardando...' : 'Guardar configuración'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
       function render() {
         if (!state.authReady || (state.authUser && state.profileLoading)) {
           $app.innerHTML = `<div class="min-h-screen flex items-center justify-center p-6 text-sm text-slate-600">Cargando sesión...</div>`;
@@ -1594,6 +1820,7 @@
           </main>
           ${state.editingOrderId ? renderEditModal() : ''}
           ${state.managingCategories && admin ? renderCategoriesModal() : ''}
+          ${state.managingNtfy && admin ? renderNtfyModal() : ''}
           ${state.exportingPdf ? renderExportPdfModal() : ''}
           ${state.editingPasswordUid && admin ? renderEditPasswordModal() : ''}
           ${state.lightboxOrderId ? renderLightbox() : ''}
@@ -1849,6 +2076,105 @@
           }
         });
 
+        document.querySelectorAll('[data-open-ntfy]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.managingNtfy = true;
+            state.ntfyDraftEnabled = state.ntfySettings.enabled;
+            state.ntfyDraftTopics = state.ntfySettings.topics || '';
+            state.ntfyDraftServer = state.ntfySettings.serverUrl || DEFAULT_NTFY_SERVER;
+            state.ntfyCopied = false;
+            state.ntfyTesting = false;
+            state.ntfySaving = false;
+            state.ntfyError = '';
+            state.ntfyNotice = '';
+            render();
+          });
+        });
+
+        document.getElementById('close-ntfy-modal')?.addEventListener('click', () => {
+          state.managingNtfy = false;
+          render();
+        });
+        document.getElementById('cancel-ntfy-modal')?.addEventListener('click', () => {
+          state.managingNtfy = false;
+          render();
+        });
+        document.getElementById('ntfy-enabled')?.addEventListener('change', (e) => {
+          state.ntfyDraftEnabled = Boolean(e.target.checked);
+          state.ntfyError = '';
+        });
+        document.getElementById('ntfy-topics')?.addEventListener('input', (e) => {
+          state.ntfyDraftTopics = e.target.value;
+          const btnTest = document.getElementById('ntfy-test-btn');
+          if (btnTest) btnTest.disabled = state.ntfyTesting || !state.ntfyDraftTopics.trim();
+        });
+        document.getElementById('ntfy-server')?.addEventListener('input', (e) => {
+          state.ntfyDraftServer = e.target.value;
+        });
+        document.getElementById('ntfy-gen-topic')?.addEventListener('click', () => {
+          state.ntfyDraftTopics = generatePrivateNtfyTopic();
+          state.ntfyError = '';
+          state.ntfyNotice = 'Canal privado generado. Suscríbete a este nombre exacto en la app ntfy de tu móvil y guarda los cambios.';
+          render();
+        });
+        document.getElementById('ntfy-copy-topic')?.addEventListener('click', async () => {
+          const clean = state.ntfyDraftTopics.trim();
+          if (!clean || !navigator.clipboard) return;
+          try {
+            await navigator.clipboard.writeText(clean);
+            state.ntfyCopied = true;
+            render();
+            setTimeout(() => { state.ntfyCopied = false; if (state.managingNtfy) render(); }, 2000);
+          } catch {}
+        });
+        document.getElementById('ntfy-test-btn')?.addEventListener('click', async () => {
+          state.ntfyError = '';
+          state.ntfyNotice = '';
+          state.ntfyTesting = true;
+          render();
+          try {
+            const count = await sendTestNtfy(state.ntfyDraftServer, state.ntfyDraftTopics);
+            state.ntfyNotice = count > 1
+              ? `Notificación de prueba enviada a ${count} canales en ntfy.`
+              : 'Notificación de prueba enviada. Comprueba el móvil donde tengas ntfy.';
+          } catch (err) {
+            state.ntfyError = err.message || 'No se pudo enviar la notificación de prueba a ntfy.';
+          } finally {
+            state.ntfyTesting = false;
+            render();
+          }
+        });
+        document.getElementById('ntfy-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          state.ntfyError = '';
+          state.ntfyNotice = '';
+          const valErr = validateNtfyInput(state.ntfyDraftServer, state.ntfyDraftTopics, state.ntfyDraftEnabled);
+          if (valErr) {
+            state.ntfyError = valErr;
+            render();
+            return;
+          }
+          const actorUid = auth.currentUser?.uid || state.profile.uid;
+          state.ntfySaving = true;
+          render();
+          try {
+            await setDoc(doc(db, 'settings', 'ntfy'), {
+              enabled: state.ntfyDraftEnabled,
+              serverUrl: normalizeNtfyServerUrl(state.ntfyDraftServer),
+              topics: state.ntfyDraftTopics.trim().slice(0, 250),
+              updatedByUid: actorUid,
+              updatedAt: serverTimestamp()
+            });
+            state.ntfySaving = false;
+            state.managingNtfy = false;
+            render();
+          } catch (err) {
+            state.ntfySaving = false;
+            state.ntfyError = err.message;
+            render();
+          }
+        });
+
         document.getElementById('add-order-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
           state.orderError = '';
@@ -1860,6 +2186,7 @@
           const notes = document.getElementById('order-notes').value.trim().slice(0, 500);
           if (!productName || !quantity) return;
           try {
+            const requesterName = state.profile.displayName.slice(0, 80);
             await addDoc(collection(db, 'orders'), {
               productName,
               quantity,
@@ -1868,7 +2195,7 @@
               notes,
               status: 'pendiente',
               requestedByUid: state.profile.uid,
-              requestedByName: state.profile.displayName.slice(0, 80),
+              requestedByName: requesterName,
               requestedAt: serverTimestamp(),
               orderedAt: null,
               orderedByUid: null,
@@ -1880,7 +2207,24 @@
             state.productDraft = '';
             state.draftPhotoDataUrl = null;
             state.draftPhotoInfo = '';
-            state.orderNotice = 'Artículo añadido con fecha y hora registradas.';
+            let notice = 'Artículo añadido con fecha y hora registradas.';
+            if (priority === 'urgente' && state.ntfySettings.enabled) {
+              try {
+                const res = await sendUrgentOrderNtfy(state.ntfySettings, {
+                  productName,
+                  quantity,
+                  category,
+                  requestedByName: requesterName,
+                  notes
+                });
+                if (res.sent > 0 && res.failed === 0) notice = 'Artículo urgente añadido y notificación enviada al móvil (ntfy).';
+                else if (res.sent > 0) notice = 'Artículo urgente añadido. Notificación enviada parcialmente a ntfy.';
+                else if (res.failed > 0) notice = 'Artículo urgente añadido, pero no se pudo enviar la alerta a ntfy.';
+              } catch {
+                notice = 'Artículo urgente añadido, pero no se pudo enviar la alerta a ntfy.';
+              }
+            }
+            state.orderNotice = notice;
             render();
           } catch (err) {
             state.orderError = err.message;
@@ -2063,6 +2407,9 @@
           const productName = document.getElementById('edit-product').value.trim().slice(0, 160);
           const quantity = document.getElementById('edit-qty').value.trim().slice(0, 40);
           if (!productName || !quantity) return;
+          const nextCategory = document.getElementById('edit-cat').value;
+          const nextPriority = document.getElementById('edit-prio').value;
+          const nextNotes = document.getElementById('edit-notes').value.trim().slice(0, 500);
           const status = document.getElementById('edit-status').value;
           const rawReq = new Date(document.getElementById('edit-req-at').value);
           const rawOrd = new Date(document.getElementById('edit-ord-at').value);
@@ -2073,9 +2420,9 @@
             await updateDoc(doc(db, 'orders', order.id), {
               productName,
               quantity,
-              category: document.getElementById('edit-cat').value,
-              priority: document.getElementById('edit-prio').value,
-              notes: document.getElementById('edit-notes').value.trim().slice(0, 500),
+              category: nextCategory,
+              priority: nextPriority,
+              notes: nextNotes,
               status,
               requestedAt: Timestamp.fromDate(safeReq),
               orderedAt: isOrdered ? Timestamp.fromDate(safeOrd) : null,
@@ -2084,6 +2431,17 @@
               photoDataUrl: state.editPhotoDataUrl || null,
               updatedAt: serverTimestamp()
             });
+            if (order.priority !== 'urgente' && nextPriority === 'urgente' && status === 'pendiente' && state.ntfySettings.enabled) {
+              try {
+                await sendUrgentOrderNtfy(state.ntfySettings, {
+                  productName,
+                  quantity,
+                  category: nextCategory,
+                  requestedByName: order.requestedByName,
+                  notes: nextNotes
+                });
+              } catch {}
+            }
             state.editingOrderId = null;
             state.orderError = '';
             render();
